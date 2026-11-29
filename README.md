@@ -30,7 +30,7 @@ The service is designed to be consumed by independent applications, including a 
 
 ### Current status
 
-The FastAPI service, database configuration, typed persistence schema, migrations, and health/readiness checks are in place. The scoped memory API, extraction worker, and semantic retrieval are the next implementation milestones.
+The FastAPI service, database configuration, typed persistence schema, migrations, health/readiness checks, and scoped memory API are available. Memory search currently uses lexical matching; automated extraction and semantic retrieval are planned next.
 
 ## Architecture
 
@@ -88,6 +88,29 @@ python -m uvicorn agentic_memory.main:app --reload
 Open [the health endpoint](http://127.0.0.1:8000/health) to confirm the service is running, [the readiness endpoint](http://127.0.0.1:8000/ready) to check storage connectivity, or explore the generated [interactive API page](http://127.0.0.1:8000/docs).
 
 <details>
+<summary>Try saving and searching a memory</summary>
+
+Create a memory:
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/memories \
+  -H 'Content-Type: application/json' \
+  -d '{"scope":{"user_id":"user-123"},"memory_type":"semantic","content":"The user prefers Python for backend services."}'
+```
+
+Search within that user's scope. The current lexical search matches words in the query against saved content; it does not yet understand synonyms or meaning.
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/memories/search \
+  -H 'Content-Type: application/json' \
+  -d '{"scope":{"user_id":"user-123"},"query":"Python backend preferences"}'
+```
+
+The current local-development API uses a single `local` tenant. Add tenant authentication before exposing it to other users or networks.
+
+</details>
+
+<details>
 <summary>Use another supported Python version</summary>
 
 Replace `python3.15` with the versioned interpreter you have installed, for example `python3.12` or `python3.14`.
@@ -96,15 +119,17 @@ Replace `python3.15` with the versioned interpreter you have installed, for exam
 
 ## API
 
-FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while the service is running. The initial surface is intentionally small; memory endpoints will be added against the contract in the HLD.
+FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while the service is running.
 
 | Method | Path | Purpose | Status |
 | --- | --- | --- | --- |
 | `GET` | `/health` | Liveness check | Available |
 | `GET` | `/ready` | Storage connectivity check | Available |
 | `POST` | `/v1/episodes` | Record an event or conversation episode | Planned |
-| `POST` | `/v1/memories` | Create a typed memory | Planned |
-| `POST` | `/v1/memories/search` | Retrieve relevant memories within a scope | Planned |
+| `POST` | `/v1/memories` | Create a scoped, typed memory | Available |
+| `POST` | `/v1/memories/search` | Search scoped memories with lexical matching | Available |
+| `GET` | `/v1/memories/{memory_id}` | Get a memory within its scope | Available |
+| `DELETE` | `/v1/memories/{memory_id}` | Delete a memory within its scope | Available |
 | `GET` | `/v1/operations/{id}` | Check asynchronous extraction status | Planned |
 
 ## Configuration
@@ -115,7 +140,7 @@ Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a 
 
 - [x] Repository scaffold and FastAPI health endpoint
 - [x] Memory and episode data model with persistence
-- [ ] Scoped memory API and lifecycle operations
+- [x] Scoped memory create/get/delete API and lexical search
 - [ ] Extraction worker and pluggable model provider
 - [ ] Hybrid retrieval with embeddings and metadata filters
 - [ ] Authentication, observability, and deployment guidance

@@ -1,6 +1,6 @@
 # Agentic Memory — High-Level Design
 
-**Status:** v1 architecture decisions recorded; service foundation implemented.
+**Status:** v1 architecture decisions recorded; service foundation and first scoped memory API implemented.
 **Last reviewed:** 2026-11-29
 
 ## 1. Purpose
@@ -40,6 +40,8 @@ The design keeps source events and reusable memories distinct. This allows the s
 | Embeddings | Provider-neutral `EmbeddingProvider` interface; record model and dimensions with each embedding | Prevents silently mixing vectors created by incompatible models. |
 | Async work | PostgreSQL-backed job/outbox table and a separate worker; no Kafka in v1 | Extraction can be slow, while a durable database job avoids an extra broker and can be scaled independently from the API. |
 | Authentication | API keys map callers to a tenant; tenant identity comes from credentials, not request JSON | Prevents callers from selecting another tenant's data by changing a payload field. Local development may use a single configured tenant. |
+
+The current local API deliberately uses one fixed `local` tenant and has no API-key authentication yet. It is suitable for local development only. Tenant credential resolution and enforcement are required before a shared or public deployment.
 
 Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [pgvector](https://github.com/pgvector/pgvector), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html).
 
@@ -113,9 +115,9 @@ An application may create a reviewed/explicit memory directly. The API validates
 
 ### Retrieval
 
-1. The caller submits a query, required user/agent scope, optional memory types/time filters, and a bounded result limit.
+1. The caller submits a query, at least one user/agent/session scope value, optional memory types, and a bounded result limit.
 2. The service applies tenant and scope filters before ranking.
-3. The retriever combines lexical and vector relevance with recency; it returns only selected records and their provenance.
+3. The planned retriever combines lexical and vector relevance with recency; the current implementation uses lexical term matching and recency, and returns selected records with their provenance.
 4. The calling agent decides how to place the returned memories into its prompt.
 
 The service does not automatically inject results into an LLM prompt. Keeping this decision with the caller makes the API usable by different runtimes.
@@ -135,7 +137,7 @@ All endpoints are JSON over HTTPS outside local development. The API key identif
 | `DELETE` | `/v1/memories/{memory_id}` | Delete one memory inside the authenticated tenant and supplied scope. |
 | `GET` | `/v1/operations/{operation_id}` | Read extraction status and safe error information. |
 
-Request/response schemas, error codes, pagination, idempotency, and authentication headers will be versioned in the generated OpenAPI contract as endpoints are implemented.
+The implemented memory endpoints validate request/response schemas through generated OpenAPI. Authentication headers, pagination, and idempotency remain future work.
 
 ## 8. Security, privacy, and reliability
 
@@ -157,7 +159,7 @@ Request/response schemas, error codes, pagination, idempotency, and authenticati
 5. **Semantic retrieval:** pluggable embeddings, pgvector storage, hybrid ranking, and retrieval evaluation.
 6. **Deployment readiness:** tenant API keys, retention controls, structured observability, and container deployment.
 
-The **Service foundation** milestone is complete: SQLAlchemy configuration, episode/memory/operation records, Alembic migrations, and a database readiness check. It uses SQLite locally so development can continue without Docker. The PostgreSQL/pgvector adapter follows before deployment and production-scale semantic search.
+The **Service foundation** milestone is complete: SQLAlchemy configuration, episode/memory/operation records, Alembic migrations, and a database readiness check. The **Memory API** milestone now supports scoped direct creation, retrieval, deletion, and lexical search. It uses SQLite locally so development can continue without Docker. The PostgreSQL/pgvector adapter follows before deployment and production-scale semantic search.
 
 ## 10. Research notes
 
