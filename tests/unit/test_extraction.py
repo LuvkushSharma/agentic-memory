@@ -1,0 +1,171 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from agentic_memory.config import LLMSettings
+from agentic_memory.memory import extraction
+from agentic_memory.memory.extraction import (
+    ExtractionResult,
+    GoogleMemoryExtractor,
+    MemoryCandidate,
+    OpenRouterMemoryExtractor,
+)
+from agentic_memory.models import Episode
+
+
+def sample_episode() -> Episode:
+    return Episode(
+        id="episode-1",
+        tenant_id="local",
+        user_id="user-1",
+        agent_id=None,
+        session_id=None,
+        source="conversation",
+        content="I prefer Python.",
+        occurred_at=datetime.now(timezone.utc),
+        attributes={},
+    )
+
+
+def test_extraction_result_accepts_valid_memories() -> None:
+    result = ExtractionResult.model_validate_json(
+        '{"memories":[{"memory_type":"semantic",'
+        '"content":"Prefers Python","confidence":0.9}]}'
+    )
+
+    assert result.memories == [
+        MemoryCandidate(
+            memory_type="semantic", content="Prefers Python", confidence=0.9
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not json",
+        '{"memories":[{"memory_type":"unknown","content":"x","confidence":0.8}]}',
+        '{"memories":[{"memory_type":"semantic","content":" ","confidence":0.8}]}',
+        '{"memories":[{"memory_type":"semantic","content":"x","confidence":1.1}]}',
+        '{"memories":[],"unexpected":"value"}',
+        '{"memories":[{"memory_type":"semantic","content":"x",'
+        '"confidence":0.8,"unexpected":"value"}]}',
+        '{"memories":['
+        + ",".join(
+            '{"memory_type":"semantic","content":"memory", "confidence":0.8}'
+            for _ in range(11)
+        )
+        + "]}",
+    ],
+)
+def test_extraction_result_rejects_bad_or_oversized_model_output(payload: str) -> None:
+    with pytest.raises((ValidationError, ValueError)):
+        ExtractionResult.model_validate_json(payload)
+
+
+def test_google_adapter_uses_selected_model_and_validates_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor = GoogleMemoryExtractor(
+        LLMSettings(provider="google", model="chosen-model", api_key="fake-key")
+    )
+    captured: dict[str, object] = {}
+
+    def fake_generate_content(**kwargs: object) -> SimpleNamespace:
+        captured.update(kwargs)
+        return SimpleNamespace(
+            text=(
+                '{"memories":[{"memory_type":"semantic",'
+                '"content":"Prefers Python","confidence":0.9}]}'
+            )
+        )
+
+    monkeypatch.setattr(extractor._client.models, "generate_content", fake_generate_content)
+    result = extractor.extract(sample_episode())
+    extractor.close()
+
+    assert captured["model"] == "chosen-model"
+    assert "I prefer Python." in str(captured["contents"])
+    assert result[0].memory_type == "semantic"
+
+
+def test_google_adapter_rejects_empty_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor = GoogleMemoryExtractor(
+        LLMSettings(provider="google", model="chosen-model", api_key="fake-key")
+    )
+    monkeypatch.setattr(
+        extractor._client.models,
+        "generate_content",
+        lambda **_kwargs: SimpleNamespace(text=None),
+    )
+
+    with pytest.raises(ValueError, match="no extraction result"):
+        extractor.extract(sample_episode())
+    extractor.close()
+
+
+def test_openrouter_adapter_uses_configured_model_and_validates_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor = OpenRouterMemoryExtractor(
+        LLMSettings(provider="openrouter", model="chosen-model:free", api_key="fake-key")
+    )
+    captured: dict[str, object] = {}
+
+    def fake_create(**kwargs: object) -> SimpleNamespace:
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=(
+                            '{"memories":[{"memory_type":"procedural",'
+                            '"content":"Use Python","confidence":0.8}]}'
+                        )
+                    )
+                )
+            ]
+        )
+
+    monkeypatch.setattr(
+        extractor._client.chat.completions, "create", fake_create
+    )
+    result = extractor.extract(sample_episode())
+    extractor.close()
+
+    assert captured["model"] == "chosen-model:free"
+    assert captured["response_format"] == {"type": "json_object"}
+    assert result[0].memory_type == "procedural"
+
+
+def test_openrouter_adapter_rejects_empty_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor = OpenRouterMemoryExtractor(
+        LLMSettings(provider="openrouter", model="chosen-model", api_key="fake-key")
+    )
+    monkeypatch.setattr(
+        extractor._client.chat.completions,
+        "create",
+        lambda **_kwargs: SimpleNamespace(choices=[]),
+    )
+
+    with pytest.raises(ValueError, match="no extraction result"):
+        extractor.extract(sample_episode())
+    extractor.close()
+
+
+def test_factory_selects_adapter_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEMORY_LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("MEMORY_LLM_MODEL", "chosen-model:free")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fake-key")
+
+    extractor = extraction.create_memory_extractor()
+    assert isinstance(extractor, OpenRouterMemoryExtractor)
+    extractor.close()

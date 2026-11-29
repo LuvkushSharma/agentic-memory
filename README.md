@@ -157,6 +157,17 @@ FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while 
 
 Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` selects `google` or `openrouter`, and `MEMORY_LLM_MODEL` selects that provider's model. Set the corresponding API key variable. Changing these values switches extraction providers without changing the API. Do not send private conversation data to an external provider until you have reviewed its data-use terms. See [the HLD](docs/architecture.md) for future per-tenant configuration.
 
+## Tests
+
+Install the development dependencies and run the API and unit test suite:
+
+```bash
+python -m pip install -e '.[dev]'
+python -m pytest
+```
+
+Tests use an isolated in-memory SQLite database and mocked model responses. They do not call Gemini or OpenRouter.
+
 ## Roadmap
 
 - [x] Repository scaffold and FastAPI health endpoint

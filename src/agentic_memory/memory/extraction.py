@@ -128,6 +128,8 @@ class OpenRouterMemoryExtractor:
                 },
             ],
         )
+        if not completion.choices:
+            raise ValueError("The selected model returned no extraction result")
         content = completion.choices[0].message.content
         if not content:
             raise ValueError("The selected model returned no extraction result")

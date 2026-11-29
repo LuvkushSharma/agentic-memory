@@ -15,7 +15,7 @@ ProviderName = Literal["google", "openrouter"]
 class LLMSettings:
     provider: ProviderName
     model: str
-    api_key: str | None
+    api_key: str
 
 
 def get_llm_settings() -> LLMSettings:

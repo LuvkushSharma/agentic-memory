@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -34,6 +34,10 @@ class MemoryCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_validity_period(self) -> "MemoryCreateRequest":
+        if self.valid_from is not None:
+            self.valid_from = _normalize_datetime(self.valid_from)
+        if self.valid_until is not None:
+            self.valid_until = _normalize_datetime(self.valid_until)
         if (
             self.valid_from is not None
             and self.valid_until is not None
@@ -41,6 +45,12 @@ class MemoryCreateRequest(BaseModel):
         ):
             raise ValueError("valid_until must be later than valid_from")
         return self
+
+
+def _normalize_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 class MemoryResponse(BaseModel):

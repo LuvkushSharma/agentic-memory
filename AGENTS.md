@@ -12,3 +12,10 @@
 - Keep commits small enough to explain, but group related work that forms one useful checkpoint. Do not commit every exploratory edit.
 - Never amend or rebase a commit that has already been pushed, and do not force-push unless the project owner explicitly asks.
 - Keep generated files, virtual environments, credentials, and local data out of commits.
+
+## Testing
+
+- Run the suite with `python -m pytest`; install its dependencies with `python -m pip install -e '.[dev]'`.
+- Keep API tests isolated with an in-memory database and FastAPI dependency overrides.
+- Mock provider SDK calls in unit tests. The default suite must never send user data or incur model charges.
+- Add live provider checks only as explicit, opt-in integration tests with synthetic inputs and clear cost/privacy notes.

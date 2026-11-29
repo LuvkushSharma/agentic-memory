@@ -77,7 +77,7 @@ def create_memory(
         if episode is None or episode.tenant_id != LOCAL_TENANT_ID:
             raise HTTPException(status_code=404, detail="Source episode not found")
         if any(
-            expected is not None and getattr(episode, key) != expected
+            getattr(episode, key) != expected
             for key, expected in (
                 ("user_id", request.scope.user_id),
                 ("agent_id", request.scope.agent_id),
@@ -119,7 +119,14 @@ def search_memories(
     if not tokens:
         return MemorySearchResponse(query=request.query, results=[])
 
-    term_filters = [func.lower(Memory.content).like(f"%{token}%") for token in tokens]
+    escaped_tokens = [
+        token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        for token in tokens
+    ]
+    term_filters = [
+        func.lower(Memory.content).like(f"%{token}%", escape="\\")
+        for token in escaped_tokens
+    ]
     score_expression = literal(0)
     for term_filter in term_filters:
         score_expression = score_expression + case((term_filter, 1), else_=0)
