@@ -20,6 +20,8 @@ Capture events, maintain durable memories, and retrieve relevant context through
 - [Quick start](#quick-start)
 - [API](#api)
 - [Configuration](#configuration)
+- [Model evaluations](#model-evaluations)
+- [Tests](#tests)
 - [Roadmap](#roadmap)
 
 ## Overview
@@ -30,7 +32,7 @@ The service is designed to be consumed by independent applications, including a 
 
 ### Current status
 
-The FastAPI service, database configuration, typed persistence schema, migrations, health/readiness checks, scoped memory API, episode ingestion, and configurable extraction worker are available. Memory search currently uses lexical matching.
+The FastAPI service, database configuration, typed persistence schema, migrations, health/readiness checks, scoped memory API, episode ingestion, configurable extraction worker, and an opt-in synthetic extraction eval set are available. Memory search currently uses lexical matching.
 
 ## Architecture
 
@@ -156,6 +158,16 @@ FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while 
 ## Configuration
 
 Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` selects `google` or `openrouter`, and `MEMORY_LLM_MODEL` selects that provider's model. Set the corresponding API key variable. Changing these values switches extraction providers without changing the API. Do not send private conversation data to an external provider until you have reviewed its data-use terms. See [the HLD](docs/architecture.md) for future per-tenant configuration.
+
+## Model evaluations
+
+The synthetic extraction eval set checks memory type, expected facts, extractions from one-time conversation, duplicate outputs, and synthetic secret leakage. Run it from the repository root:
+
+```bash
+python -m evals.run_memory_extraction --confirm-model-calls --limit 3
+```
+
+The confirmation flag is required because each case sends its event text to the configured provider. Remove `--limit 3` to run the full dataset. Each case starts one model call; provider SDKs may retry transient failures. Reports go under `.local/evaluations/` and remain out of Git. Scoring is deterministic phrase matching against expected results; it is a useful regression signal, not a substitute for reviewing paraphrases or adding new cases. See [the evaluation design](docs/architecture.md#memory-extraction-evaluations).
 
 ## Tests
 

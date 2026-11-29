@@ -1,6 +1,6 @@
 # Agentic Memory — High-Level Design
 
-**Status:** v1 architecture decisions recorded; service foundation, scoped memory API, episode ingestion, and initial extraction worker implemented.
+**Status:** v1 architecture decisions recorded; service foundation, scoped memory API, episode ingestion, extraction worker, and initial model-quality eval set implemented.
 **Last reviewed:** 2026-11-29
 
 ## 1. Purpose
@@ -161,7 +161,7 @@ The current endpoints validate request/response schemas through generated OpenAP
 1. **Service foundation:** configuration, SQLAlchemy session management, portable schema, and migrations. Complete.
 2. **Memory API:** typed create/get/delete, scoped filters, and lexical search. Complete.
 3. **Episode ingestion:** source event persistence, durable operation records, and a separate worker. Initial slice complete; lease recovery and retries remain.
-4. **Extraction:** pluggable Gemini/OpenRouter model adapters, schema validation, candidate deduplication, and provenance are implemented. Confidence policy, cross-episode deduplication, and supersession remain.
+4. **Extraction:** pluggable Gemini/OpenRouter model adapters, schema validation, candidate deduplication, provenance, and a synthetic regression eval set are implemented. Confidence policy, cross-episode deduplication, and supersession remain.
 5. **Semantic retrieval:** pluggable embeddings, pgvector storage, hybrid ranking, and retrieval evaluation.
 6. **Deployment readiness:** tenant API keys, retention controls, structured observability, and container deployment.
 
@@ -177,3 +177,9 @@ Provider designs informed the separation of episodes, facts, access patterns, an
 - **LangMem** documents semantic, episodic, and procedural memory, including structured profiles and searchable collections. [Concepts](https://langchain-ai.github.io/langmem/concepts/conceptual_guide/)
 
 These systems use different abstractions; this design borrows patterns, not a vendor's taxonomy as a fixed standard.
+
+## 11. Memory extraction evaluations
+
+`evals/datasets/memory_extraction_v1.jsonl` is a small synthetic golden set covering stable facts and preferences, procedures, notable episodes, irrelevant conversation, unsupported inferences, duplicates, and prompt-injection/secret-leak cases. `python -m evals.run_memory_extraction` calls the selected provider once per case and writes a JSON report under ignored `.local/evaluations/`; the CLI requires an explicit `--confirm-model-calls` flag.
+
+The initial scorer matches expected memory types and phrases one-to-one, then reports precision, recall, false positives/negatives, and forbidden-string hits. Deterministic grading is inexpensive and repeatable when the expected facts are known. Phrase matching can miss valid paraphrases, so the score is a regression signal and each model change should be reviewed with sample outputs. Add cases when product behavior is clarified; keep the dataset synthetic. A future stage can compare models and add a rubric-based judge for qualities that phrase matching cannot score. This follows the general evaluation workflow of using task-specific examples and computation-based metrics when ground truth is available; [Google's evaluation overview](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/evaluation-overview) describes these metric categories and dataset-first comparisons.

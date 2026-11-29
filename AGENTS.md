@@ -19,3 +19,4 @@
 - Keep API tests isolated with an in-memory database and FastAPI dependency overrides.
 - Mock provider SDK calls in unit tests. The default suite must never send user data or incur model charges.
 - Add live provider checks only as explicit, opt-in integration tests with synthetic inputs and clear cost/privacy notes.
+- Keep model-quality evaluation cases synthetic and versioned. Use deterministic graders where expected outputs are known, and keep live provider evaluation opt-in.
