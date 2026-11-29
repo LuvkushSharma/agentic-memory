@@ -7,3 +7,8 @@
 - Do not add technologies just because they are popular. Explain the problem a component solves before proposing it.
 - Keep architecture decisions and their reasons in `docs/` as they become final.
 - Do not commit secrets. Provide safe environment-variable examples when configuration is introduced.
+- Work in clear milestones. When a milestone is complete, review the diff and Git status, make one coherent commit, and push it to the tracked branch.
+- Use conventional commit prefixes such as `feat:`, `fix:`, `docs:`, and `chore:`; describe the completed change in the message.
+- Keep commits small enough to explain, but group related work that forms one useful checkpoint. Do not commit every exploratory edit.
+- Never amend or rebase a commit that has already been pushed, and do not force-push unless the learner explicitly asks.
+- Keep generated files, virtual environments, credentials, and local data out of commits.
