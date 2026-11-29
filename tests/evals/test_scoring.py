@@ -218,16 +218,65 @@ def test_report_contains_model_summary_and_not_raw_input(tmp_path: Path) -> None
     assert "content" not in output_path.read_text()
 
 
-def test_evaluation_error_is_counted_as_failure() -> None:
+def test_evaluation_error_is_not_scored_as_an_extraction_failure() -> None:
     cases = runner.load_dataset(DATASET)[:2]
     extractor = StubExtractor(RuntimeError("temporary provider error"))
     result = runner.run_evaluation(cases, extractor)
 
-    summary = summarize_cases(result)
+    summary = summarize_cases(result, requested_case_count=len(cases))
 
-    assert summary["failed_cases"] == 1
+    assert summary["case_count"] == 2
+    assert summary["attempted_case_count"] == 1
+    assert summary["scored_case_count"] == 0
+    assert summary["not_run_case_count"] == 1
+    assert summary["failed_cases"] == 0
     assert summary["execution_errors"] == 1
-    assert summary["precision"] == 0.0
+    assert summary["precision"] is None
+    assert summary["recall"] is None
+    assert summary["run_status"] == "provider_error"
+
+
+def test_provider_error_preserves_scores_for_prior_cases() -> None:
+    cases = runner.load_dataset(DATASET)[:3]
+    expected_phrase = cases[0].expected[0].match_any[0]
+
+    class SequentialExtractor:
+        responses: list[list[MemoryCandidate] | Exception] = [
+            [candidate(expected_phrase)],
+            RuntimeError("provider unavailable"),
+        ]
+
+        def extract(self, _episode: object) -> list[MemoryCandidate]:
+            response = self.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        def close(self) -> None:
+            pass
+
+    result = runner.run_evaluation(cases, SequentialExtractor())
+    summary = summarize_cases(result, requested_case_count=len(cases))
+
+    assert summary["true_positives"] == 1
+    assert summary["scored_case_count"] == 1
+    assert summary["attempted_case_count"] == 2
+    assert summary["not_run_case_count"] == 1
+    assert summary["execution_errors"] == 1
+    assert summary["precision"] == 1.0
+    assert summary["recall"] == 1.0
+    assert summary["run_status"] == "provider_error"
+
+
+def test_provider_error_report_includes_only_its_safe_status_code() -> None:
+    class FakeServerError(RuntimeError):
+        code = 503
+
+    case = runner.load_dataset(DATASET)[0]
+    result = runner.run_evaluation([case], StubExtractor(FakeServerError("private details")))
+
+    assert result[0]["provider_status_code"] == 503
+    assert "private details" not in json.dumps(result)
 
 
 def test_cli_requires_explicit_confirmation_before_live_calls(

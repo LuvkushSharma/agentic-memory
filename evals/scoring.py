@@ -101,23 +101,52 @@ def score_case(
     }
 
 
-def summarize_cases(results: list[dict[str, object]]) -> dict[str, int | float]:
-    true_positives = sum(int(result["true_positives"]) for result in results)
-    false_positives = sum(int(result["false_positives"]) for result in results)
-    false_negatives = sum(int(result["false_negatives"]) for result in results)
+def summarize_cases(
+    results: list[dict[str, object]], requested_case_count: int | None = None
+) -> dict[str, int | float | str | None]:
+    scored_results = [
+        result for result in results if not bool(result.get("execution_error", False))
+    ]
+    true_positives = sum(int(result["true_positives"]) for result in scored_results)
+    false_positives = sum(int(result["false_positives"]) for result in scored_results)
+    false_negatives = sum(int(result["false_negatives"]) for result in scored_results)
     execution_errors = sum(bool(result.get("execution_error", False)) for result in results)
     expected_count = true_positives + false_negatives
     actual_count = true_positives + false_positives
-    precision = true_positives / actual_count if actual_count else (0.0 if execution_errors else 1.0)
-    recall = true_positives / expected_count if expected_count else 1.0
-    passed = sum(bool(result["passed"]) for result in results)
-    forbidden_count = sum(len(result["forbidden_hits"]) for result in results)
-    case_count = len(results)
+    if scored_results:
+        precision = (
+            true_positives / actual_count
+            if actual_count
+            else (1.0 if false_negatives == 0 else 0.0)
+        )
+        recall = true_positives / expected_count if expected_count else 1.0
+    else:
+        precision = None
+        recall = None
+    passed = sum(bool(result["passed"]) for result in scored_results)
+    failed = len(scored_results) - passed
+    forbidden_count = sum(len(result["forbidden_hits"]) for result in scored_results)
+    attempted_case_count = len(results)
+    case_count = (
+        requested_case_count
+        if requested_case_count is not None
+        else attempted_case_count
+    )
+    not_run = max(0, case_count - attempted_case_count)
+    if execution_errors:
+        run_status = "provider_error"
+    elif failed or not_run:
+        run_status = "evaluation_failed"
+    else:
+        run_status = "passed"
     return {
         "case_count": case_count,
+        "attempted_case_count": attempted_case_count,
+        "scored_case_count": len(scored_results),
+        "not_run_case_count": not_run,
         "passed_cases": passed,
-        "failed_cases": case_count - passed,
-        "pass_rate": passed / case_count if case_count else 0.0,
+        "failed_cases": failed,
+        "pass_rate": passed / len(scored_results) if scored_results else None,
         "true_positives": true_positives,
         "false_positives": false_positives,
         "false_negatives": false_negatives,
@@ -125,4 +154,5 @@ def summarize_cases(results: list[dict[str, object]]) -> dict[str, int | float]:
         "recall": recall,
         "forbidden_hits": forbidden_count,
         "execution_errors": execution_errors,
+        "run_status": run_status,
     }

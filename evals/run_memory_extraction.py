@@ -67,21 +67,23 @@ def run_evaluation(
         try:
             candidates = extractor.extract(_episode_for_case(case))
         except Exception as exc:
-            results.append(
-                {
-                    "id": case.id,
-                    "scenario": case.scenario,
-                    "passed": False,
-                    "execution_error": True,
-                    "expected_count": len(case.expected),
-                    "actual_count": 0,
-                    "true_positives": 0,
-                    "false_positives": 0,
-                    "false_negatives": len(case.expected),
-                    "forbidden_hits": [],
-                    "error_type": type(exc).__name__,
-                }
-            )
+            error_result: dict[str, object] = {
+                "id": case.id,
+                "scenario": case.scenario,
+                "passed": False,
+                "execution_error": True,
+                "expected_count": len(case.expected),
+                "actual_count": 0,
+                "true_positives": 0,
+                "false_positives": 0,
+                "false_negatives": len(case.expected),
+                "forbidden_hits": [],
+                "error_type": type(exc).__name__,
+            }
+            status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+            if isinstance(status_code, int):
+                error_result["provider_status_code"] = status_code
+            results.append(error_result)
             break
         results.append(score_case(case, candidates))
     return results
@@ -93,17 +95,22 @@ def _write_report(
     provider: str,
     model: str,
     output_path: Path,
+    requested_case_count: int | None = None,
 ) -> dict[str, object]:
     report: dict[str, object] = {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "provider": provider,
         "model": model,
-        "summary": summarize_cases(results),
+        "summary": summarize_cases(results, requested_case_count),
         "cases": results,
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(report, indent=2) + "\n")
     return report
+
+
+def _format_metric(value: object) -> str:
+    return f"{value:.3f}" if isinstance(value, float) else "n/a"
 
 
 def main() -> int:
@@ -155,16 +162,23 @@ def main() -> int:
         provider=settings.provider,
         model=settings.model,
         output_path=output_path,
+        requested_case_count=len(cases),
     )
     summary = report["summary"]
     assert isinstance(summary, dict)
+    precision = summary["precision"]
+    recall = summary["recall"]
+    pass_rate = summary["pass_rate"]
     print(
-        f"Cases: {summary['passed_cases']}/{summary['case_count']} passed; "
-        f"precision={summary['precision']:.3f}; recall={summary['recall']:.3f}; "
+        f"Cases: {summary['passed_cases']}/{summary['scored_case_count']} passed; "
+        f"attempted={summary['attempted_case_count']}/{summary['case_count']}; "
+        f"pass_rate={_format_metric(pass_rate)}; "
+        f"precision={_format_metric(precision)}; recall={_format_metric(recall)}; "
+        f"provider_errors={summary['execution_errors']}; "
         f"forbidden_hits={summary['forbidden_hits']}"
     )
     print(f"Report: {output_path}")
-    return 0 if summary["failed_cases"] == 0 else 1
+    return 0 if summary["run_status"] == "passed" else 1
 
 
 if __name__ == "__main__":
