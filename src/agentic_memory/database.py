@@ -4,8 +4,11 @@ import os
 from collections.abc import Generator
 from pathlib import Path
 
+from dotenv import load_dotenv
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
+
+load_dotenv(override=False)
 
 DEFAULT_DATABASE_URL = "sqlite:///./.local/agentic_memory.db"
 

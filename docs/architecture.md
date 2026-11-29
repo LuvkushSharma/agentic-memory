@@ -1,6 +1,6 @@
 # Agentic Memory — High-Level Design
 
-**Status:** v1 architecture decisions recorded; service foundation and first scoped memory API implemented.
+**Status:** v1 architecture decisions recorded; service foundation, scoped memory API, episode ingestion, and initial extraction worker implemented.
 **Last reviewed:** 2026-11-29
 
 ## 1. Purpose
@@ -40,10 +40,13 @@ The design keeps source events and reusable memories distinct. This allows the s
 | Embeddings | Provider-neutral `EmbeddingProvider` interface; record model and dimensions with each embedding | Prevents silently mixing vectors created by incompatible models. |
 | Async work | PostgreSQL-backed job/outbox table and a separate worker; no Kafka in v1 | Extraction can be slow, while a durable database job avoids an extra broker and can be scaled independently from the API. |
 | Authentication | API keys map callers to a tenant; tenant identity comes from credentials, not request JSON | Prevents callers from selecting another tenant's data by changing a payload field. Local development may use a single configured tenant. |
+| Extraction model configuration | A provider adapter will resolve a tenant-owned model profile; local development may use one provider key from environment variables | Applications can change provider/model without coupling memory records or agent identity to one vendor. Credentials must not be selected by an untrusted actor ID or stored as plaintext in memory records. |
 
 The current local API deliberately uses one fixed `local` tenant and has no API-key authentication yet. It is suitable for local development only. Tenant credential resolution and enforcement are required before a shared or public deployment.
 
-Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [pgvector](https://github.com/pgvector/pgvector), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html).
+For local development, the extraction worker reads one provider/model pair and its key from `.env`. This is not a per-customer credential store. In a multi-tenant version, authentication will establish the tenant; a tenant-owned provider profile will select the provider and model, and a secret manager or encrypted credential store will resolve its key. An agent/actor identifier can select a profile only within that authenticated tenant. This supports switching models without treating an actor ID as proof of identity.
+
+Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [pgvector](https://github.com/pgvector/pgvector), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html), [Gemini API key setup](https://ai.google.dev/gemini-api/docs/get-started), [Gemini structured output](https://ai.google.dev/gemini-api/docs/structured-output), [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing), [OpenRouter authentication](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request), [OpenRouter free models and limits](https://openrouter.ai/collections/free-models), and [OWASP secrets management guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
 
 ## 4. Memory taxonomy and record model
 
@@ -106,8 +109,10 @@ The local SQLite adapter is used for the initial persistence milestone. PostgreS
 2. Authentication establishes `tenant_id`; the caller cannot override it in the body.
 3. The API stores the episode and a pending extraction operation in one database transaction.
 4. The API returns `202 Accepted` with the operation ID so the chat request does not wait for model extraction.
-5. A worker claims the operation, extracts typed memory candidates, adds provenance and embeddings, then marks the operation complete or failed.
+5. A separately run worker claims the operation, sends the episode content to the configured provider/model, extracts typed memory candidates, links them to the source episode, then marks the operation complete or failed.
 6. The caller can poll the operation endpoint. A later search returns the created memories.
+
+The local worker uses one provider/model configuration for the whole development instance. Episode content leaves the local service when extraction runs, so review the provider's current data-use and retention terms before sending sensitive conversations. Use synthetic examples while developing.
 
 ### Direct memory write
 
@@ -137,7 +142,7 @@ All endpoints are JSON over HTTPS outside local development. The API key identif
 | `DELETE` | `/v1/memories/{memory_id}` | Delete one memory inside the authenticated tenant and supplied scope. |
 | `GET` | `/v1/operations/{operation_id}` | Read extraction status and safe error information. |
 
-The implemented memory endpoints validate request/response schemas through generated OpenAPI. Authentication headers, pagination, and idempotency remain future work.
+The current endpoints validate request/response schemas through generated OpenAPI. Authentication headers, pagination, idempotency, and automatic recovery of operations left running by a worker crash remain future work.
 
 ## 8. Security, privacy, and reliability
 
@@ -146,20 +151,21 @@ The implemented memory endpoints validate request/response schemas through gener
 - Keep model/provider keys in environment configuration or a secret manager, never in source control.
 - Do not log raw conversation text or credentials. Log IDs, operation state, latency, and provider error categories.
 - Use database transactions so an episode and its extraction job cannot become inconsistent.
-- Make worker operations idempotent so retrying a failed job does not create duplicate memories.
+- Keep provider calls outside database transactions; commit extracted memories and operation success together.
+- The initial worker does not retry or recover jobs left running by a crash; add leases, idempotency, and retry limits before running multiple workers in a deployment.
 - Apply bounded request sizes, result limits, and extraction timeouts.
 - Require API-key authentication before exposing the service beyond localhost.
 
 ## 9. Implementation milestones
 
-1. **Service foundation:** configuration, SQLAlchemy session management, portable schema, and migrations.
-2. **Memory API:** typed create/get/delete, scoped filters, and lexical search.
-3. **Episode ingestion:** source event persistence, durable operation records, and worker lifecycle.
-4. **Extraction:** pluggable model adapter, candidate filtering, deduplication, supersession, and provenance.
+1. **Service foundation:** configuration, SQLAlchemy session management, portable schema, and migrations. Complete.
+2. **Memory API:** typed create/get/delete, scoped filters, and lexical search. Complete.
+3. **Episode ingestion:** source event persistence, durable operation records, and a separate worker. Initial slice complete; lease recovery and retries remain.
+4. **Extraction:** pluggable Gemini/OpenRouter model adapters, schema validation, candidate deduplication, and provenance are implemented. Confidence policy, cross-episode deduplication, and supersession remain.
 5. **Semantic retrieval:** pluggable embeddings, pgvector storage, hybrid ranking, and retrieval evaluation.
 6. **Deployment readiness:** tenant API keys, retention controls, structured observability, and container deployment.
 
-The **Service foundation** milestone is complete: SQLAlchemy configuration, episode/memory/operation records, Alembic migrations, and a database readiness check. The **Memory API** milestone now supports scoped direct creation, retrieval, deletion, and lexical search. It uses SQLite locally so development can continue without Docker. The PostgreSQL/pgvector adapter follows before deployment and production-scale semantic search.
+The **Service foundation** milestone is complete: SQLAlchemy configuration, episode/memory/operation records, Alembic migrations, and a database readiness check. The **Memory API** supports scoped direct creation, retrieval, deletion, and lexical search. Episode ingestion commits a source event and pending operation together; a separately run worker calls the configured Gemini or OpenRouter adapter and stores validated, source-linked memories. The local implementation currently uses SQLite and a single worker. PostgreSQL/pgvector, worker lease recovery, and deployment-scale concurrency remain future work.
 
 ## 10. Research notes
 

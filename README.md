@@ -30,7 +30,7 @@ The service is designed to be consumed by independent applications, including a 
 
 ### Current status
 
-The FastAPI service, database configuration, typed persistence schema, migrations, health/readiness checks, and scoped memory API are available. Memory search currently uses lexical matching; automated extraction and semantic retrieval are planned next.
+The FastAPI service, database configuration, typed persistence schema, migrations, health/readiness checks, scoped memory API, episode ingestion, and configurable extraction worker are available. Memory search currently uses lexical matching.
 
 ## Architecture
 
@@ -44,7 +44,7 @@ flowchart LR
     Core --> Retrieval[Scoped retrieval]
     Retrieval -->|ranked memories| API
     API --> Client
-    Extractor[Pluggable extraction model] -. planned .-> Core
+    Extractor[Configured Gemini or OpenRouter extractor] -. extraction worker .-> Core
     Embedder[Pluggable embedding model] -. planned .-> Retrieval
 ```
 
@@ -76,7 +76,10 @@ python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e .
+cp -n .env.example .env
 ```
+
+Add your chosen provider's API key to `.env`. The checked-in example contains no credentials.
 
 Apply the database schema, then start the service:
 
@@ -85,12 +88,30 @@ alembic upgrade head
 python -m uvicorn agentic_memory.main:app --reload
 ```
 
+In a second terminal, with the same virtual environment active, start the extraction worker:
+
+```bash
+python -m agentic_memory.worker
+```
+
+The API stores episodes and returns an operation ID immediately. The worker reads pending operations, asks the configured provider to extract memories, and stores the results. Keep both processes running while trying episode ingestion.
+
 Open [the health endpoint](http://127.0.0.1:8000/health) to confirm the service is running, [the readiness endpoint](http://127.0.0.1:8000/ready) to check storage connectivity, or explore the generated [interactive API page](http://127.0.0.1:8000/docs).
 
 <details>
-<summary>Try saving and searching a memory</summary>
+<summary>Try saving, extracting, and searching a memory</summary>
 
-Create a memory:
+Submit a source event. This example is synthetic; the raw event is sent to the configured LLM provider for extraction.
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/episodes \
+  -H 'Content-Type: application/json' \
+  -d '{"scope":{"user_id":"user-123"},"source":"conversation","content":"I prefer Python for backend services. I usually use FastAPI."}'
+```
+
+The response includes an `operation_id`. Poll it with `GET /v1/operations/{operation_id}` in the interactive API docs. After it reports `succeeded`, search for the extracted memories below.
+
+You can still create a memory directly:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/memories \
@@ -125,23 +146,24 @@ FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while 
 | --- | --- | --- | --- |
 | `GET` | `/health` | Liveness check | Available |
 | `GET` | `/ready` | Storage connectivity check | Available |
-| `POST` | `/v1/episodes` | Record an event or conversation episode | Planned |
+| `POST` | `/v1/episodes` | Record an event and enqueue memory extraction | Available |
 | `POST` | `/v1/memories` | Create a scoped, typed memory | Available |
 | `POST` | `/v1/memories/search` | Search scoped memories with lexical matching | Available |
 | `GET` | `/v1/memories/{memory_id}` | Get a memory within its scope | Available |
 | `DELETE` | `/v1/memories/{memory_id}` | Delete a memory within its scope | Available |
-| `GET` | `/v1/operations/{id}` | Check asynchronous extraction status | Planned |
+| `GET` | `/v1/operations/{id}` | Check asynchronous extraction status | Available |
 
 ## Configuration
 
-Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Keep credentials in the local environment, never in Git.
+Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` selects `google` or `openrouter`, and `MEMORY_LLM_MODEL` selects that provider's model. Set the corresponding API key variable. Changing these values switches extraction providers without changing the API. Do not send private conversation data to an external provider until you have reviewed its data-use terms. See [the HLD](docs/architecture.md) for future per-tenant configuration.
 
 ## Roadmap
 
 - [x] Repository scaffold and FastAPI health endpoint
 - [x] Memory and episode data model with persistence
 - [x] Scoped memory create/get/delete API and lexical search
-- [ ] Extraction worker and pluggable model provider
+- [x] Episode ingestion, durable extraction operation, and Gemini/OpenRouter provider adapters
+- [ ] Provider-profile management and protected per-tenant credentials
 - [ ] Hybrid retrieval with embeddings and metadata filters
 - [ ] Authentication, observability, and deployment guidance
 
