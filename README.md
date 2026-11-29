@@ -1,52 +1,125 @@
-# Agentic Memory Service
+<div align="center">
 
-A from-scratch learning project to build a reusable memory service that future agent applications can call.
+# Agentic Memory
 
-We are starting with research and architecture, not code. See [the HLD](docs/architecture.md) for the current design questions and proposed first version.
+**Reusable memory infrastructure for AI agents and applications.**
 
-## Learning goals
+Capture events, maintain durable memories, and retrieve relevant context through a versioned API.
 
-- Understand what an agent memory service does and how it differs from chat history.
-- Build a service that lets an application save useful information and retrieve it later.
-- Learn memory extraction, storage, retrieval, correction, deletion, scoping, and evaluation one step at a time.
-- Keep the service reusable so our later AgentCore-style platform can call it through an API.
+[Architecture](docs/architecture.md) · [API docs](http://127.0.0.1:8000/docs) · [Issues](https://github.com/LuvkushSharma/agentic-memory/issues)
 
-## Current stack
+</div>
 
-- **Python 3.12 or newer** for the project runtime; we plan to use Python 3.15 if the AI libraries we select support it.
-- **FastAPI** for the HTTP API.
-- **Uvicorn** to run the API locally.
+---
 
-The workspace currently has Python 3.9.6, which is below the project's target. Install a newer Python before creating the virtual environment. The latest stable release is not always the best project runtime if an AI library has not caught up, so we will verify compatibility as we add dependencies.
+## Contents
 
-## Run locally
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Memory model](#memory-model)
+- [Quick start](#quick-start)
+- [API](#api)
+- [Configuration](#configuration)
+- [Roadmap](#roadmap)
 
-From this directory, create and activate an isolated environment, then install the project:
+## Overview
+
+Agentic Memory is a standalone service that applications can call to preserve useful information across interactions. It keeps event history separate from reusable memories and links derived memories to their source, so callers can retrieve relevant context and understand where it came from.
+
+The service is designed to be consumed by independent applications, including a future agent runtime. Its API and storage layers are separate from any specific agent framework or model provider.
+
+### Current status
+
+The FastAPI service, database configuration, typed persistence schema, migrations, and health/readiness checks are in place. The scoped memory API, extraction worker, and semantic retrieval are the next implementation milestones.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client[Agent or application] -->|REST / JSON| API[FastAPI service]
+    API --> Core[Memory domain]
+    Core --> Episodes[(Episodes)]
+    Core --> Memories[(Typed memories)]
+    Episodes -->|source and provenance| Memories
+    Core --> Retrieval[Scoped retrieval]
+    Retrieval -->|ranked memories| API
+    API --> Client
+    Extractor[Pluggable extraction model] -. planned .-> Core
+    Embedder[Pluggable embedding model] -. planned .-> Retrieval
+```
+
+The complete design, data lifecycle, API contract, and implementation decisions are in the [High-Level Design](docs/architecture.md).
+
+## Memory model
+
+| Type | Purpose | Example |
+| --- | --- | --- |
+| **Episodic** | A specific event, decision, attempt, or outcome with its time and source | “The CSV import failed because the date column was malformed.” |
+| **Semantic** | A reusable fact, relationship, or preference | “The user prefers Python.” |
+| **Procedural** | A reusable method for completing a task | “Validate the date format before importing the CSV.” |
+
+Working context for the current task remains with the agent runtime. These categories describe memory purpose; they do not require separate databases.
+
+## Quick start
+
+### Requirements
+
+- Python 3.12 or newer
+- `pip`
+
+The project uses SQLite for local development. PostgreSQL with `pgvector` is the target for deployed environments. Install the optional driver with `python -m pip install -e '.[postgres]'` when using PostgreSQL.
+
+### Install and run
 
 ```bash
 python3.15 -m venv .venv
 source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-Start the development server:
+Apply the database schema, then start the service:
 
 ```bash
-uvicorn agentic_memory.main:app --reload
+alembic upgrade head
+python -m uvicorn agentic_memory.main:app --reload
 ```
 
-Open `http://127.0.0.1:8000/health` to see the health response, and `http://127.0.0.1:8000/docs` to explore FastAPI's generated API page.
+Open [the health endpoint](http://127.0.0.1:8000/health) to confirm the service is running, [the readiness endpoint](http://127.0.0.1:8000/ready) to check storage connectivity, or explore the generated [interactive API page](http://127.0.0.1:8000/docs).
 
-## Starter layout
+<details>
+<summary>Use another supported Python version</summary>
 
-```text
-src/agentic_memory/
-├── main.py                 # creates the FastAPI application
-└── api/routes/health.py    # small endpoint to confirm the server is running
-```
+Replace `python3.15` with the versioned interpreter you have installed, for example `python3.12` or `python3.14`.
 
-We will add memory, storage, and extraction modules when we reach those concepts, instead of creating empty folders for hypothetical future code.
+</details>
 
-## Status
+## API
 
-Starter API scaffold is in place. Memory behavior, database, model provider, save/search API contract, and sync/async processing remain open design decisions.
+FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while the service is running. The initial surface is intentionally small; memory endpoints will be added against the contract in the HLD.
+
+| Method | Path | Purpose | Status |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Liveness check | Available |
+| `GET` | `/ready` | Storage connectivity check | Available |
+| `POST` | `/v1/episodes` | Record an event or conversation episode | Planned |
+| `POST` | `/v1/memories` | Create a typed memory | Planned |
+| `POST` | `/v1/memories/search` | Retrieve relevant memories within a scope | Planned |
+| `GET` | `/v1/operations/{id}` | Check asynchronous extraction status | Planned |
+
+## Configuration
+
+Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Keep credentials in the local environment, never in Git.
+
+## Roadmap
+
+- [x] Repository scaffold and FastAPI health endpoint
+- [x] Memory and episode data model with persistence
+- [ ] Scoped memory API and lifecycle operations
+- [ ] Extraction worker and pluggable model provider
+- [ ] Hybrid retrieval with embeddings and metadata filters
+- [ ] Authentication, observability, and deployment guidance
+
+## License
+
+No license has been selected yet.

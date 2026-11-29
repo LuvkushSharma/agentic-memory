@@ -1,155 +1,171 @@
-# Agentic Memory Service — High-Level Design (Draft)
+# Agentic Memory — High-Level Design
 
-**Status:** Early research draft; Python/FastAPI selected for the first API scaffold; storage and memory design choices remain open.  
-**Audience:** Learner building their first memory service.
+**Status:** v1 architecture decisions recorded; service foundation implemented.
+**Last reviewed:** 2026-11-29
 
-## Current implementation decision
+## 1. Purpose
 
-For the service API and learning project, we will use **Python with FastAPI**. FastAPI builds on Python type annotations and Pydantic models to validate request data and generate OpenAPI documentation. This gives us a clear, inspectable HTTP boundary for future apps to call. This is a decision about the first service framework; it does not decide the database, extraction model, or background-job design.
+Agentic Memory is a standalone service that applications use to preserve useful information across interactions. It accepts event records, derives durable memories, and returns relevant memories to an authorized caller. A future agent runtime will consume the service through its public API.
 
-The project supports **Python 3.12+**. The workspace's current `python3` is 3.9.6, so its environment needs a newer Python before dependencies can be installed. The learner asked to install the latest stable Python; as of 2026-11-29, that is Python 3.15.2. We can use it if the AI libraries we choose support it; otherwise, use a supported 3.14 release for this project. The Python requirement stays broad enough to allow either.
+The design keeps source events and reusable memories distinct. This allows the system to retain provenance, represent changing facts over time, and make retrieval explainable.
 
-Sources: [FastAPI type hints and Pydantic](https://fastapi.tiangolo.com/python-types/), [FastAPI request bodies and generated docs](https://fastapi.tiangolo.com/tutorial/body/), [FastAPI applications with multiple files](https://fastapi.tiangolo.com/tutorial/bigger-applications/).
+## 2. Design goals
 
-## 1. What are we building?
+- Provide a stable HTTP API that works with different agent frameworks and model providers.
+- Separate event capture from durable memory extraction and retrieval.
+- Support episodic, semantic, and procedural memory with explicit scope and provenance.
+- Isolate data by tenant and caller-defined user, agent, and session identifiers.
+- Make saves durable and searchable while keeping slow extraction work off the conversation request path.
+- Start with a simple deployable architecture and add infrastructure only when requirements justify it.
 
-A separate service that an application can ask to remember useful information and later find relevant information again. Our future AgentCore-style platform will be one such application.
+### Out of scope for v1
 
-Think of it as a notebook with two smart abilities:
+- Running an agent loop or managing tools/MCP servers. Those belong to the later agent platform.
+- A Neo4j knowledge base or general document GraphRAG. The memory service focuses on interaction-derived state.
+- Supporting every possible memory taxonomy or a separate database per category.
+- Training or fine-tuning a model.
 
-1. When an app sends a conversation, the service can pick out information that may be useful later.
-2. When the app asks a question later, the service can find memories related to that question.
+## 3. Decisions
 
-The service should eventually let its caller inspect, correct, and delete memories too. We will design these behaviors before implementing them.
-
-## 2. What did provider research show?
-
-### Mem0
-
-Mem0 documents both a managed Platform and a self-hosted/open-source library. Its integration model includes operations to add memories and search them later. The hosted Platform's current add flow can process extraction asynchronously and return an event ID that the caller can check. Its open-source library can be called directly from an application. This shows that an API/SDK boundary is a practical integration pattern; a separate streaming platform is not required just to connect an app to memory.
-
-Sources: [Mem0 add-memory guide](https://github.com/mem0ai/mem0/blob/main/docs/core-concepts/memory-operations/add.mdx), [Mem0 add API reference](https://github.com/mem0ai/mem0/blob/main/docs/api-reference/memory/add-memories.mdx).
-
-### Letta
-
-Letta documents at least two different memory behaviors: memory blocks that are kept in the agent's prompt, and archival memory that the agent searches when needed. This is a reminder that "memory" does not have to mean one storage type or one retrieval pattern. Our standalone service will focus first on reusable save-and-retrieve behavior, then we can decide whether other styles belong in scope.
-
-Sources: [Letta memory blocks](https://docs.letta.com/v1-sdk/memory/memory-blocks), [Letta archival memory](https://docs.letta.com/v1-sdk/memory/archival-memory).
-
-## 3. How memory categories are used
-
-There is no single industry-wide set of memory buckets that every product implements the same way. Recent surveys describe memory along several dimensions, including cognitive mechanism (episodic, semantic, working, procedural, etc.), storage location, and whose memory it is (user or agent). Products choose structures that fit their agent and retrieval needs. A category says what a memory is for; it does **not** by itself require a separate database. [Survey of foundation-agent memory](https://arxiv.org/abs/2602.06052)
-
-| Category | Beginner-friendly meaning | Example | Common use |
-| --- | --- | --- | --- |
-| Working / short-term | What the agent needs for the task happening right now | Current question, tool result, current plan | Kept in the active conversation or agent state; usually not a permanent user memory |
-| Episodic | A specific thing that happened, with its time and situation | “On Tuesday we tried the CSV import; it failed because the date column was malformed.” | Recall a past event, decision, attempt, or outcome; keep its source and time |
-| Semantic / factual | A fact or relationship that can be reused without replaying the event | “The user prefers Python”; “Project Atlas uses Postgres” | Personalization and factual recall; may need source, confidence, and when it was true |
-| Procedural | A useful way of doing a task | “For this learner, explain recursion with a concrete analogy, then trace a small example.” | Reuse a successful method or behavior rule |
-
-These categories can overlap. An episode (“the user corrected the explanation on Nov 28”) can support a semantic preference (“the user wants source-backed comparisons before design decisions”) or a procedural lesson (“research existing patterns before proposing an architecture”). That transformation is often called consolidation or promotion. We should only do it when it adds value; it should not erase the original evidence automatically.
-
-### How selected products represent this
-
-| System | What its docs/papers emphasize | What we can learn |
+| Area | v1 decision | Reason |
 | --- | --- | --- |
-| Mem0 | Extracts and retrieves salient information from conversations; offers vector-style memory and a graph variant for relations. Its current materials discuss extraction, multi-signal search, entities, and temporal reasoning. | A memory layer can extract small reusable items and rank them using more than one signal. Product version and hosted/OSS behavior matter, so verify specifics at implementation time. |
-| Zep / Graphiti | Keeps raw input as episodic nodes and derives entity nodes and relationship edges, with timestamps/validity so changing facts can be represented over time. | Keeping the original episode and linking derived facts to it helps answer “what do we believe now?” and “where did that belief come from?” |
-| Letta | Keeps selected memory blocks visible in the agent prompt and offers archival memory that the agent queries when needed. | Memory can be divided by access pattern: always-in-context versus search-on-demand, rather than only by semantic category. |
-| LangMem | Explicitly describes semantic, episodic, and procedural memory; within semantic memory it distinguishes editable structured profiles from collections of searchable records. | A user's current profile and a growing set of historical facts are different jobs and may need different update/retrieval behavior. |
+| Runtime and API | Python 3.12+ with FastAPI; REST/JSON under `/v1` | Typed request/response models and generated OpenAPI docs provide a clear integration contract. |
+| Local development | SQLite through SQLAlchemy | The service can run locally without a database server. This is a development adapter, not the production deployment target. |
+| Deployed storage | PostgreSQL with `pgvector` | Keeps structured records, metadata, provenance, and embeddings together. `pgvector` supports exact and approximate vector search inside PostgreSQL. |
+| ORM and migrations | SQLAlchemy 2.x and Alembic | Relational mapping and explicit schema migrations keep database changes reviewable. |
+| Durable types | `episodic`, `semantic`, `procedural` | Covers events, reusable facts/preferences, and reusable methods. Working context stays in the agent runtime. |
+| Source records | Store episodes separately from derived memories and link them by ID | Preserves event context and provenance without treating every transcript turn as a durable fact. |
+| Retrieval | Scope filters first, then hybrid lexical/vector ranking and recency | Exact terms, meaning, time, and caller scope solve different retrieval problems. The first implementation may ship lexical retrieval before embeddings are configured. |
+| Extraction | Provider-neutral `MemoryExtractor` interface | Model choice can change without changing the API or stored memory contract. |
+| Embeddings | Provider-neutral `EmbeddingProvider` interface; record model and dimensions with each embedding | Prevents silently mixing vectors created by incompatible models. |
+| Async work | PostgreSQL-backed job/outbox table and a separate worker; no Kafka in v1 | Extraction can be slow, while a durable database job avoids an extra broker and can be scaled independently from the API. |
+| Authentication | API keys map callers to a tenant; tenant identity comes from credentials, not request JSON | Prevents callers from selecting another tenant's data by changing a payload field. Local development may use a single configured tenant. |
 
-Sources: [Mem0 paper](https://arxiv.org/abs/2504.19413), [Zep paper](https://arxiv.org/abs/2501.13956), [Graphiti documentation](https://help.getzep.com/graphiti/getting-started/welcome), [LangMem concepts](https://langchain-ai.github.io/langmem/concepts/conceptual_guide/), plus the Letta docs linked above. Benchmark numbers in vendor papers and marketing pages are claims under their stated test setup, not guarantees for our future system.
+Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [pgvector](https://github.com/pgvector/pgvector), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html).
 
-## 4. A useful starting model for our service
+## 4. Memory taxonomy and record model
 
-The evidence suggests separating **meaning** from **storage plumbing**:
+Memory type describes **why the information is retained**. Scope describes **who can retrieve it**. Storage describes **how it is represented**. Keep those dimensions independent.
 
-- Keep the category/type on each memory so callers can ask for, filter, and evaluate the kinds they need.
-- Keep a source link and timestamps so a derived fact can be traced back to the conversation or event that supported it.
-- Treat user/agent/project/session scope as a separate field from memory type. “Who can see this?” and “what kind of thing is this?” are different questions.
-- Start with one service and a simple persistence layer. Do not create a database per category unless real usage or scale requires it.
-- Keep active working context in the agent/runtime for now; the durable service should focus first on memories that need to survive beyond the current request/session.
-- Consider raw episodes plus derived semantic facts as a strong design candidate. Decide how much raw conversation to retain only after discussing privacy, user control, and storage cost.
-- Treat procedural memory as a later experiment. Store observable successful methods, not private hidden chain-of-thought.
+| Type | Definition | Example |
+| --- | --- | --- |
+| `episodic` | A specific event with context and time | A deployment failed after a schema migration. |
+| `semantic` | A reusable fact, relationship, or preference | A user prefers concise technical explanations. |
+| `procedural` | A reusable method or behavior learned from an outcome | Run the migration check before deploying. |
 
-This is a proposed direction informed by provider patterns, not a final schema. We will test it with examples before choosing fields or databases.
+Preferences are semantic memories, not a separate required store. Working memory (the current task, messages, and intermediate tool results) remains in the agent runtime. A source episode may lead to several memories, and a memory can retain a link to the episode that supports it.
 
-## 5. Real-time does not mean Kafka
+### Core entities
 
-An app can call a normal web API during a conversation and get a response immediately. That is already an online, interactive integration. Kafka or another queue/event stream is a separate option for moving lots of events between services, buffering work, or letting components process independently. It adds infrastructure and concepts, so we should only add it if our requirements call for it.
+**Episode** — an immutable record of an interaction, observation, or task event. Contains a stable ID, tenant and caller scope, event time, source, content or approved excerpt, metadata, and optional expiry time. Raw-content retention is configurable; deployments must define a retention policy.
 
-There are two separate decisions:
+**Memory** — a reusable item. Contains a stable ID, tenant and caller scope, type, content, source episode ID (when known), optional superseding memory ID, confidence/provenance, valid-time interval when applicable, metadata, lifecycle status, and creation/update timestamps.
 
-- **How does the app talk to the memory service?** Likely a request/response API for our first version, with an SDK later if helpful.
-- **How does the memory service process a save?** It might finish before replying (synchronous), or accept the request and finish later (asynchronous/background job).
+**Operation** — status for asynchronous extraction work: accepted, running, succeeded, or failed, with timestamps and a safe error summary.
 
-An API can support either processing style. We must not confuse "real-time app interaction" with "every internal operation is synchronous."
+Updates should preserve history. A new fact that changes a prior fact supersedes it with a validity boundary; explicit deletion removes the selected memory and follows the configured source-retention policy. We do not store hidden chain-of-thought as memory.
 
-## 6. Example interaction
-
-Suppose an app is chatting with a user who says, "I prefer vegetarian meals." Later, the user asks for dinner ideas.
-
-1. The app sends the conversation turn and a user/session identifier to the memory service.
-2. The service decides whether there is something durable and useful to keep.
-3. The service stores the resulting memory, with enough identity information to keep users' memories separate.
-4. Later, the app asks the service for memories relevant to "Suggest a dinner."
-5. The service returns relevant memories, and the app decides whether to include them in the agent's prompt.
+## 5. Component architecture
 
 ```mermaid
-sequenceDiagram
-    participant App as Agent application
-    participant Memory as Our memory service
-    participant Store as Memory storage
-    App->>Memory: Save conversation turn + user/session scope
-    Memory->>Memory: Decide what may be worth remembering
-    Memory->>Store: Persist selected memory
-    Memory-->>App: Saved result (or accepted job status)
-    App->>Memory: Search for memories relevant to the new request
-    Memory->>Store: Find matching memories
-    Store-->>Memory: Candidate memories
-    Memory-->>App: Relevant memories
-    App->>App: Add selected memories to agent context
+flowchart TB
+    Client[Agent application]
+    API[FastAPI REST API]
+    Auth[Tenant authentication]
+    DB[(PostgreSQL + pgvector)]
+    Jobs[Outbox / operation queue]
+    Worker[Extraction worker]
+    Extractor[MemoryExtractor adapter]
+    Embedder[EmbeddingProvider adapter]
+    Retriever[Scoped hybrid retriever]
+
+    Client -->|episodes, writes, search| API
+    API --> Auth
+    API -->|save episode + job in one transaction| DB
+    API -->|direct memory write| DB
+    Jobs --> DB
+    Worker -->|claim and update operation| DB
+    Worker --> Extractor
+    Worker --> Embedder
+    Worker -->|source-linked memories + embeddings| DB
+    API --> Retriever
+    Retriever --> DB
+    Retriever -->|ranked memories + provenance| API
+    API --> Client
 ```
 
-This is a learning picture, not a final protocol. In particular, whether save waits for extraction/storage or returns a job status is undecided.
+The local SQLite adapter is used for the initial persistence milestone. PostgreSQL is the deployment target; vector search and the durable worker queue are enabled there. API schemas and domain rules remain database-independent.
 
-## 7. Initial scope
+## 6. Request and data flows
 
-The first useful version should answer these questions with a small working system:
+### Episode ingestion
 
-- Can an app save a memory for a particular user?
-- Can that app later search and retrieve it?
-- Can we see why the memory was saved and where it came from?
-- Can a memory be corrected or deleted?
-- Can two users' memories stay isolated?
+1. The caller submits an episode and user/agent/session scope.
+2. Authentication establishes `tenant_id`; the caller cannot override it in the body.
+3. The API stores the episode and a pending extraction operation in one database transaction.
+4. The API returns `202 Accepted` with the operation ID so the chat request does not wait for model extraction.
+5. A worker claims the operation, extracts typed memory candidates, adds provenance and embeddings, then marks the operation complete or failed.
+6. The caller can poll the operation endpoint. A later search returns the created memories.
 
-Memory categories such as preferences, facts, and episodes are candidates to investigate. We should not force every memory into a complicated taxonomy before examples show what is useful.
+### Direct memory write
 
-## 8. Processing choices to study before implementation
+An application may create a reviewed/explicit memory directly. The API validates its type and scope, writes it synchronously, and returns the memory record. This supports corrections, imports, and systems that perform extraction themselves.
 
-| Choice | Simple first option | When another option may help |
+### Retrieval
+
+1. The caller submits a query, required user/agent scope, optional memory types/time filters, and a bounded result limit.
+2. The service applies tenant and scope filters before ranking.
+3. The retriever combines lexical and vector relevance with recency; it returns only selected records and their provenance.
+4. The calling agent decides how to place the returned memories into its prompt.
+
+The service does not automatically inject results into an LLM prompt. Keeping this decision with the caller makes the API usable by different runtimes.
+
+## 7. Initial API contract
+
+All endpoints are JSON over HTTPS outside local development. The API key identifies a tenant; IDs in the body further scope memories within that tenant.
+
+| Method | Path | Behavior |
 | --- | --- | --- |
-| App integration | HTTP API request/response | SDK wrapper can make a stable API easier to use from a language |
-| Save processing | Finish save and return the result | Background job helps if extraction is slow or callers should not wait |
-| Internal queue | No separate broker | Add a queue if durable buffering, retries, throughput, or independent workers justify it |
-| Retrieval | Explicit search request before the model call | Agent/tool-driven retrieval may fit systems where the agent chooses when to search |
+| `GET` | `/health` | Liveness check. |
+| `GET` | `/ready` | Readiness check including storage connectivity. |
+| `POST` | `/v1/episodes` | Persist an episode and enqueue extraction; return `202` plus operation ID. |
+| `POST` | `/v1/memories` | Create an explicit typed memory synchronously. |
+| `POST` | `/v1/memories/search` | Search using a query, required scope, optional types/time filters, and result limit. |
+| `GET` | `/v1/memories/{memory_id}` | Fetch one memory inside the authenticated tenant and supplied scope. |
+| `DELETE` | `/v1/memories/{memory_id}` | Delete one memory inside the authenticated tenant and supplied scope. |
+| `GET` | `/v1/operations/{operation_id}` | Read extraction status and safe error information. |
 
-These are investigation prompts, not final decisions. We will look at latency, correctness, learning value, operational complexity, and cost before locking the design.
+Request/response schemas, error codes, pagination, idempotency, and authentication headers will be versioned in the generated OpenAPI contract as endpoints are implemented.
 
-## 9. Still open
+## 8. Security, privacy, and reliability
 
-- Which language and web framework should we learn with?
-- Which model/provider will extract candidate memories?
-- What should the first storage backend be?
-- Which exact API requests and responses should callers use?
-- Should the first save operation be synchronous or asynchronous?
-- What memory types and lifecycle rules do we actually need?
-- How will we measure whether a memory was worth saving and whether search found the right one?
+- Derive tenant scope from API credentials. Enforce tenant and user/agent/session predicates on every read and write.
+- Store only the episode content required by extraction and provenance; make retention configurable and document deletion behavior.
+- Keep model/provider keys in environment configuration or a secret manager, never in source control.
+- Do not log raw conversation text or credentials. Log IDs, operation state, latency, and provider error categories.
+- Use database transactions so an episode and its extraction job cannot become inconsistent.
+- Make worker operations idempotent so retrying a failed job does not create duplicate memories.
+- Apply bounded request sizes, result limits, and extraction timeouts.
+- Require API-key authentication before exposing the service beyond localhost.
 
-## 10. Next learning steps
+## 9. Implementation milestones
 
-1. Walk through the diagrams and vocabulary together, correcting anything that feels unclear.
-2. Compare Mem0's two deployment options and Letta's two memory behaviors in more detail.
-3. Choose the smallest first use case and write down requirements in plain language.
-4. Only then choose a language, API shape, and first storage approach.
-5. Build a tiny vertical slice: save one memory and retrieve it later. Add extraction and other capabilities gradually.
+1. **Service foundation:** configuration, SQLAlchemy session management, portable schema, and migrations.
+2. **Memory API:** typed create/get/delete, scoped filters, and lexical search.
+3. **Episode ingestion:** source event persistence, durable operation records, and worker lifecycle.
+4. **Extraction:** pluggable model adapter, candidate filtering, deduplication, supersession, and provenance.
+5. **Semantic retrieval:** pluggable embeddings, pgvector storage, hybrid ranking, and retrieval evaluation.
+6. **Deployment readiness:** tenant API keys, retention controls, structured observability, and container deployment.
+
+The **Service foundation** milestone is complete: SQLAlchemy configuration, episode/memory/operation records, Alembic migrations, and a database readiness check. It uses SQLite locally so development can continue without Docker. The PostgreSQL/pgvector adapter follows before deployment and production-scale semantic search.
+
+## 10. Research notes
+
+Provider designs informed the separation of episodes, facts, access patterns, and provenance:
+
+- **Mem0** describes extracting and retrieving salient information from conversations, with graph memory for relationships. [Paper](https://arxiv.org/abs/2504.19413) · [Add-memory API](https://github.com/mem0ai/mem0/blob/main/docs/core-concepts/memory-operations/add.mdx)
+- **Zep / Graphiti** stores raw episodes and derives time-aware entities and relationships. [Paper](https://arxiv.org/abs/2501.13956) · [Graphiti docs](https://help.getzep.com/graphiti/getting-started/welcome)
+- **Letta** distinguishes prompt-resident memory blocks from on-demand archival memory. [Memory blocks](https://docs.letta.com/v1-sdk/memory/memory-blocks) · [Archival memory](https://docs.letta.com/v1-sdk/memory/archival-memory)
+- **LangMem** documents semantic, episodic, and procedural memory, including structured profiles and searchable collections. [Concepts](https://langchain-ai.github.io/langmem/concepts/conceptual_guide/)
+
+These systems use different abstractions; this design borrows patterns, not a vendor's taxonomy as a fixed standard.
