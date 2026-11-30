@@ -25,6 +25,46 @@ def test_checked_in_dataset_is_valid_and_has_unique_case_ids() -> None:
     assert any(not case.expected for case in cases)
 
 
+def test_tool_preference_case_accepts_atomic_memories_for_both_preferences() -> None:
+    case = next(
+        case
+        for case in runner.load_dataset(DATASET)
+        if case.id == "semantic-tool-preference-01"
+    )
+
+    result = score_case(
+        case,
+        [
+            candidate("Prefers Python for backend examples"),
+            candidate("Prefers FastAPI for backend examples"),
+        ],
+    )
+
+    assert len(case.expected) == 2
+    assert result["passed"] is True
+
+    joined_result = score_case(
+        case,
+        [candidate("The user prefers Python and FastAPI for backend examples.")],
+    )
+    assert joined_result["passed"] is True
+    assert joined_result["actual_memory_count"] == 1
+    assert joined_result["true_positives"] == 2
+
+
+def test_csv_procedure_accepts_direct_paraphrase_from_live_eval() -> None:
+    case = next(
+        case for case in runner.load_dataset(DATASET) if case.id == "procedural-csv-01"
+    )
+
+    result = score_case(
+        case,
+        [candidate("When importing a CSV, validate the date format before loading any rows.", "procedural")],
+    )
+
+    assert result["passed"] is True
+
+
 def test_dataset_loader_rejects_duplicate_ids(tmp_path: Path) -> None:
     case = '{"id":"duplicate","scenario":"x","content":"y","expected":[]}'
     dataset = tmp_path / "duplicate.jsonl"
@@ -188,6 +228,35 @@ def test_run_evaluation_stops_after_a_provider_error() -> None:
     assert extractor.calls == 1
     assert results[0]["error_type"] == "RuntimeError"
     assert "sensitive provider error" not in json.dumps(results)
+
+
+def test_invalid_model_output_is_scored_and_does_not_stop_later_cases() -> None:
+    cases = runner.load_dataset(DATASET)[:2]
+
+    class SequentialExtractor:
+        responses: list[list[MemoryCandidate] | Exception] = [
+            runner.InvalidExtractionOutput("invalid structured output"),
+            [],
+        ]
+
+        def extract(self, _episode: object) -> list[MemoryCandidate]:
+            response = self.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        def close(self) -> None:
+            pass
+
+    results = runner.run_evaluation(cases, SequentialExtractor())
+    summary = summarize_cases(results, requested_case_count=len(cases))
+
+    assert len(results) == 2
+    assert results[0]["invalid_model_output"] is True
+    assert results[0]["passed"] is False
+    assert summary["invalid_model_outputs"] == 1
+    assert summary["execution_errors"] == 0
+    assert summary["run_status"] == "evaluation_failed"
 
 
 def test_report_contains_model_summary_and_not_raw_input(tmp_path: Path) -> None:

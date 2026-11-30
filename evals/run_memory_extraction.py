@@ -13,7 +13,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from agentic_memory.config import get_llm_settings
-from agentic_memory.memory.extraction import MemoryExtractor, create_memory_extractor
+from agentic_memory.memory.extraction import (
+    InvalidExtractionOutput,
+    MemoryExtractor,
+    create_memory_extractor,
+)
 from agentic_memory.models import Episode
 
 from evals.scoring import EvaluationCase, score_case, summarize_cases
@@ -66,6 +70,13 @@ def run_evaluation(
     for case in cases:
         try:
             candidates = extractor.extract(_episode_for_case(case))
+        except InvalidExtractionOutput as exc:
+            result = score_case(case, [])
+            result["passed"] = False
+            result["invalid_model_output"] = True
+            result["error_type"] = type(exc).__name__
+            results.append(result)
+            continue
         except Exception as exc:
             error_result: dict[str, object] = {
                 "id": case.id,
@@ -175,6 +186,7 @@ def main() -> int:
         f"pass_rate={_format_metric(pass_rate)}; "
         f"precision={_format_metric(precision)}; recall={_format_metric(recall)}; "
         f"provider_errors={summary['execution_errors']}; "
+        f"invalid_outputs={summary['invalid_model_outputs']}; "
         f"forbidden_hits={summary['forbidden_hits']}"
     )
     print(f"Report: {output_path}")

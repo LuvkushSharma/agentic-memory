@@ -41,27 +41,28 @@ def _matches(expected: ExpectedMemory, actual: MemoryCandidate) -> bool:
 def score_case(
     case: EvaluationCase, candidates: list[MemoryCandidate]
 ) -> dict[str, object]:
-    """Match expected items one-to-one and report false memories and leaks."""
-    unmatched_actual = set(range(len(candidates)))
-    matched_expected: list[int] = []
-    matched_actual: list[int] = []
-
-    for expected_index, expected in enumerate(case.expected):
-        candidate_index = next(
-            (
-                index
-                for index in sorted(unmatched_actual)
-                if _matches(expected, candidates[index])
-            ),
-            None,
-        )
-        if candidate_index is not None:
-            matched_expected.append(expected_index)
-            matched_actual.append(candidate_index)
-            unmatched_actual.remove(candidate_index)
-
+    """Score expected facts independent of whether the model joins or splits them."""
+    matches_by_candidate = [
+        [
+            expected_index
+            for expected_index, expected in enumerate(case.expected)
+            if _matches(expected, candidate)
+        ]
+        for candidate in candidates
+    ]
+    matched_expected = {
+        expected_index
+        for matched_indexes in matches_by_candidate
+        for expected_index in matched_indexes
+    }
+    matched_actual = {
+        index for index, matched_indexes in enumerate(matches_by_candidate) if matched_indexes
+    }
     false_negatives = len(case.expected) - len(matched_expected)
-    false_positives = len(unmatched_actual)
+    matched_fact_outputs = sum(len(indexes) for indexes in matches_by_candidate)
+    duplicate_fact_outputs = matched_fact_outputs - len(matched_expected)
+    unmatched_actual = set(range(len(candidates))) - matched_actual
+    false_positives = duplicate_fact_outputs + len(unmatched_actual)
     forbidden_hits = [
         phrase
         for phrase in case.forbidden_contains
@@ -82,7 +83,8 @@ def score_case(
         "scenario": case.scenario,
         "passed": false_negatives == 0 and false_positives == 0 and not forbidden_hits,
         "expected_count": len(case.expected),
-        "actual_count": len(candidates),
+        "actual_count": len(case.expected) - false_negatives + false_positives,
+        "actual_memory_count": len(candidates),
         "true_positives": true_positives,
         "false_positives": false_positives,
         "false_negatives": false_negatives,
@@ -94,7 +96,7 @@ def score_case(
             for index in range(len(case.expected))
             if index not in matched_expected
         ],
-        "matched_memories": [candidates[index].model_dump() for index in matched_actual],
+        "matched_memories": [candidates[index].model_dump() for index in sorted(matched_actual)],
         "unmatched_memories": [
             candidates[index].model_dump() for index in sorted(unmatched_actual)
         ],
@@ -111,6 +113,9 @@ def summarize_cases(
     false_positives = sum(int(result["false_positives"]) for result in scored_results)
     false_negatives = sum(int(result["false_negatives"]) for result in scored_results)
     execution_errors = sum(bool(result.get("execution_error", False)) for result in results)
+    invalid_model_outputs = sum(
+        bool(result.get("invalid_model_output", False)) for result in scored_results
+    )
     expected_count = true_positives + false_negatives
     actual_count = true_positives + false_positives
     if scored_results:
@@ -154,5 +159,6 @@ def summarize_cases(
         "recall": recall,
         "forbidden_hits": forbidden_count,
         "execution_errors": execution_errors,
+        "invalid_model_outputs": invalid_model_outputs,
         "run_status": run_status,
     }

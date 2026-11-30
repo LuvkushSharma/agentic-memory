@@ -3,7 +3,7 @@
 from typing import Literal, Protocol
 
 from openai import OpenAI
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agentic_memory.config import LLMSettings, get_llm_settings
 from agentic_memory.models import Episode
@@ -31,6 +31,20 @@ class ExtractionResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     memories: list[MemoryCandidate] = Field(max_length=10)
+
+
+class InvalidExtractionOutput(ValueError):
+    """The model responded, but its output could not be used as memories."""
+
+
+def _parse_extraction_output(content: str | None) -> list[MemoryCandidate]:
+    if not content:
+        raise InvalidExtractionOutput("The model returned no extraction result")
+    try:
+        result = ExtractionResult.model_validate_json(content)
+    except ValidationError as exc:
+        raise InvalidExtractionOutput("The model returned invalid extraction data") from exc
+    return result.memories
 
 
 class MemoryExtractor(Protocol):
@@ -90,9 +104,7 @@ class GoogleMemoryExtractor:
                 max_output_tokens=1_500,
             ),
         )
-        if not response.text:
-            raise ValueError("The selected model returned no extraction result")
-        return ExtractionResult.model_validate_json(response.text).memories
+        return _parse_extraction_output(response.text)
 
     def close(self) -> None:
         self._client.close()
@@ -129,11 +141,8 @@ class OpenRouterMemoryExtractor:
             ],
         )
         if not completion.choices:
-            raise ValueError("The selected model returned no extraction result")
-        content = completion.choices[0].message.content
-        if not content:
-            raise ValueError("The selected model returned no extraction result")
-        return ExtractionResult.model_validate_json(content).memories
+            return _parse_extraction_output(None)
+        return _parse_extraction_output(completion.choices[0].message.content)
 
     def close(self) -> None:
         self._client.close()
