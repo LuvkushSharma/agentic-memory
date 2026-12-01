@@ -1,27 +1,84 @@
 """Poll durable extraction operations and turn episodes into memories."""
 
 import logging
+import random
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from agentic_memory.database import SessionFactory
 from agentic_memory.memory.extraction import MemoryExtractor, create_memory_extractor
 from agentic_memory.models import Episode, Memory, Operation
+from agentic_memory.observability import flush_traces, observation
 
 logger = logging.getLogger("agentic_memory.worker")
 POLL_INTERVAL_SECONDS = 1
+LEASE_DURATION_SECONDS = 180
+RETRY_BASE_SECONDS = 5
+RETRY_MAX_SECONDS = 300
+RETRYABLE_STATUS_CODES = {408, 409, 425, 429}
+RETRYABLE_CONNECTION_ERRORS = {
+    "APIConnectionError",
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "Timeout",
+}
+
+
+def _is_retryable(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if isinstance(status_code, int):
+        return status_code in RETRYABLE_STATUS_CODES or status_code >= 500
+    return isinstance(exc, (ConnectionError, TimeoutError)) or type(exc).__name__ in RETRYABLE_CONNECTION_ERRORS
+
+
+def _retry_delay_seconds(attempt_count: int) -> float:
+    delay = min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** max(0, attempt_count - 1))
+    return delay + random.uniform(0, delay * 0.2)
 
 
 def _claim_next_operation() -> str | None:
-    """Atomically change one pending operation to running."""
+    """Atomically claim ready work or reclaim work whose worker lease expired."""
+    now = datetime.now(timezone.utc)
+    lease_expires_at = now + timedelta(seconds=LEASE_DURATION_SECONDS)
+    with SessionFactory.begin() as session:
+        # A worker can die repeatedly without reaching the normal exception
+        # handler. Stop reclaiming once those crashed attempts use the budget.
+        session.execute(
+            update(Operation)
+            .where(
+                Operation.status == "running",
+                Operation.lease_expires_at.is_not(None),
+                Operation.lease_expires_at <= now,
+                Operation.attempt_count >= Operation.max_attempts,
+            )
+            .values(
+                status="failed",
+                finished_at=now,
+                lease_expires_at=None,
+                next_attempt_at=None,
+                error_summary="Worker lease expired after the maximum attempts.",
+            )
+        )
+    pending_ready = and_(
+        Operation.status == "pending",
+        or_(Operation.next_attempt_at.is_(None), Operation.next_attempt_at <= now),
+    )
+    lease_expired = and_(
+        Operation.status == "running",
+        Operation.lease_expires_at.is_not(None),
+        Operation.lease_expires_at <= now,
+        Operation.attempt_count < Operation.max_attempts,
+    )
+    claimable = or_(pending_ready, lease_expired)
     with SessionFactory() as session:
         operation_id = session.scalar(
             select(Operation.id)
-            .where(Operation.status == "pending")
+            .where(claimable)
             .order_by(Operation.created_at)
             .limit(1)
         )
@@ -30,8 +87,14 @@ def _claim_next_operation() -> str | None:
 
         result = session.execute(
             update(Operation)
-            .where(Operation.id == operation_id, Operation.status == "pending")
-            .values(status="running")
+            .where(Operation.id == operation_id, claimable)
+            .values(
+                status="running",
+                attempt_count=Operation.attempt_count + 1,
+                lease_expires_at=lease_expires_at,
+                finished_at=None,
+                error_summary=None,
+            )
         )
         session.commit()
         return operation_id if result.rowcount == 1 else None
@@ -91,6 +154,8 @@ def _process_operation(operation_id: str, extractor: MemoryExtractor) -> None:
         operation.status = "succeeded"
         operation.finished_at = datetime.now(timezone.utc)
         operation.error_summary = None
+        operation.next_attempt_at = None
+        operation.lease_expires_at = None
 
 
 def process_one_operation(extractor: MemoryExtractor) -> bool:
@@ -98,21 +163,37 @@ def process_one_operation(extractor: MemoryExtractor) -> bool:
     if operation_id is None:
         return False
     try:
-        _process_operation(operation_id, extractor)
+        with observation(
+            "memory.worker.operation",
+            input_metadata={"operation_id": operation_id},
+        ) as span:
+            _process_operation(operation_id, extractor)
+            if span is not None:
+                span.update(output={"status": "succeeded"})
     except Exception as exc:
         # Provider exception messages can contain request details, so keep the
         # durable error safe and log only the exception class and operation ID.
         logger.error(
             "Extraction failed for operation %s (%s)", operation_id, type(exc).__name__
         )
+        now = datetime.now(timezone.utc)
         with SessionFactory.begin() as session:
             operation = session.get(Operation, operation_id)
             if operation is not None and operation.status == "running":
-                operation.status = "failed"
-                operation.finished_at = datetime.now(timezone.utc)
-                operation.error_summary = (
-                    "Extraction failed. Check the configured provider, model, and API key."
-                )
+                can_retry = _is_retryable(exc) and operation.attempt_count < operation.max_attempts
+                operation.status = "pending" if can_retry else "failed"
+                operation.finished_at = None if can_retry else now
+                operation.lease_expires_at = None
+                if can_retry:
+                    operation.next_attempt_at = now + timedelta(
+                        seconds=_retry_delay_seconds(operation.attempt_count)
+                    )
+                    operation.error_summary = "Temporary extraction failure; retry scheduled."
+                else:
+                    operation.next_attempt_at = None
+                    operation.error_summary = (
+                        "Extraction failed after retries. Check the configured provider, model, and API key."
+                    )
     return True
 
 
@@ -126,6 +207,7 @@ def run_worker() -> None:
                 time.sleep(POLL_INTERVAL_SECONDS)
     finally:
         extractor.close()
+        flush_traces()
 
 
 if __name__ == "__main__":

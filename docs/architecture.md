@@ -1,7 +1,7 @@
 # Agentic Memory — High-Level Design
 
-**Status:** v1 architecture decisions recorded; service foundation, scoped memory API, episode ingestion, extraction worker, and initial model-quality eval set implemented.
-**Last reviewed:** 2026-11-29
+**Status:** v1 API, tenant-key authentication, worker leases/retries, optional Langfuse tracing, container deployment reference, and 26-case synthetic eval set implemented. Production hardening items remain listed below.
+**Last reviewed:** 2026-12-01
 
 ## 1. Purpose
 
@@ -39,12 +39,12 @@ The design keeps source events and reusable memories distinct. This allows the s
 | Extraction | Provider-neutral `MemoryExtractor` interface | Model choice can change without changing the API or stored memory contract. |
 | Embeddings | Provider-neutral `EmbeddingProvider` interface; record model and dimensions with each embedding | Prevents silently mixing vectors created by incompatible models. |
 | Async work | PostgreSQL-backed job/outbox table and a separate worker; no Kafka in v1 | Extraction can be slow, while a durable database job avoids an extra broker and can be scaled independently from the API. |
-| Authentication | API keys map callers to a tenant; tenant identity comes from credentials, not request JSON | Prevents callers from selecting another tenant's data by changing a payload field. Local development may use a single configured tenant. |
+| Authentication | High-entropy bearer API keys map callers to a tenant; only a hash and lookup prefix are stored | Prevents callers from selecting another tenant by changing request data. Keys are provisioned/revoked through an operator CLI and tenant identity comes from the credential. |
 | Extraction model configuration | A provider adapter will resolve a tenant-owned model profile; local development may use one provider key from environment variables | Applications can change provider/model without coupling memory records or agent identity to one vendor. Credentials must not be selected by an untrusted actor ID or stored as plaintext in memory records. |
 
-The current local API deliberately uses one fixed `local` tenant and has no API-key authentication yet. It is suitable for local development only. Tenant credential resolution and enforcement are required before a shared or public deployment.
+The API now authenticates all data routes with tenant-scoped bearer keys. Health and readiness remain public for infrastructure probes. Keys are provisioned and revoked through the operator CLI; the full secret is shown only at creation and is never stored in the database. This is a first authentication layer, not a complete public SaaS control plane: tenant lifecycle, per-tenant provider profiles, rate limits, and deployment hardening remain open.
 
-For local development, the extraction worker reads one provider/model pair and its key from `.env`. This is not a per-customer credential store. In a multi-tenant version, authentication will establish the tenant; a tenant-owned provider profile will select the provider and model, and a secret manager or encrypted credential store will resolve its key. An agent/actor identifier can select a profile only within that authenticated tenant. This supports switching models without treating an actor ID as proof of identity.
+The extraction worker still reads one provider/model pair and its key from `.env`. This is not a per-customer credential store. A later tenant-owned provider profile will select the provider and model, and a secret manager or encrypted credential store will resolve its key. An agent/actor identifier can select a profile only within the authenticated tenant. This supports switching models without treating an actor ID as proof of identity.
 
 Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [pgvector](https://github.com/pgvector/pgvector), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html), [Gemini API key setup](https://ai.google.dev/gemini-api/docs/get-started), [Gemini structured output](https://ai.google.dev/gemini-api/docs/structured-output), [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing), [OpenRouter authentication](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request), [OpenRouter free models and limits](https://openrouter.ai/collections/free-models), and [OWASP secrets management guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
 
@@ -66,7 +66,7 @@ Preferences are semantic memories, not a separate required store. Working memory
 
 **Memory** — a reusable item. Contains a stable ID, tenant and caller scope, type, content, source episode ID (when known), optional superseding memory ID, confidence/provenance, valid-time interval when applicable, metadata, lifecycle status, and creation/update timestamps.
 
-**Operation** — status for asynchronous extraction work: accepted, running, succeeded, or failed, with timestamps and a safe error summary.
+**Operation** — status for asynchronous extraction work: pending, running, succeeded, or failed, with attempt counts, retry timing, lease expiry, timestamps, and a safe error summary.
 
 Updates should preserve history. A new fact that changes a prior fact supersedes it with a validity boundary; explicit deletion removes the selected memory and follows the configured source-retention policy. We do not store hidden chain-of-thought as memory.
 
@@ -129,7 +129,7 @@ The service does not automatically inject results into an LLM prompt. Keeping th
 
 ## 7. Initial API contract
 
-All endpoints are JSON over HTTPS outside local development. The API key identifies a tenant; IDs in the body further scope memories within that tenant.
+All data endpoints require `Authorization: Bearer <api-key>` over HTTPS outside local development. The credential identifies a tenant; IDs in the body further scope memories within that tenant. `/health` and `/ready` are public.
 
 | Method | Path | Behavior |
 | --- | --- | --- |
@@ -142,7 +142,7 @@ All endpoints are JSON over HTTPS outside local development. The API key identif
 | `DELETE` | `/v1/memories/{memory_id}` | Delete one memory inside the authenticated tenant and supplied scope. |
 | `GET` | `/v1/operations/{operation_id}` | Read extraction status and safe error information. |
 
-The current endpoints validate request/response schemas through generated OpenAPI. Authentication headers, pagination, idempotency, and automatic recovery of operations left running by a worker crash remain future work.
+The current endpoints validate request/response schemas through generated OpenAPI. Worker leases allow another worker to reclaim an operation after a crash; transient provider failures use bounded retries and backoff. Pagination, idempotent episode submission, API rate limits, tenant lifecycle administration, and operation cancellation remain future work.
 
 ## 8. Security, privacy, and reliability
 
@@ -150,23 +150,23 @@ The current endpoints validate request/response schemas through generated OpenAP
 - Store only the episode content required by extraction and provenance; make retention configurable and document deletion behavior.
 - Keep model/provider keys in environment configuration or a secret manager, never in source control.
 - Do not log raw conversation text or credentials. Log IDs, operation state, latency, and provider error categories.
-- Use OpenTelemetry-compatible instrumentation and Langfuse as the planned first trace/evaluation UI. Keep instrumentation behind a small adapter so the memory service and future agent runtime stay framework/provider agnostic; redact episode text and credentials before exporting traces.
+- Optional Langfuse tracing covers API requests and extraction operations when both keys are configured. Export only route/method/status, opaque IDs, provider/model, and counts/types; raw episode text and memory content are excluded.
 - Use database transactions so an episode and its extraction job cannot become inconsistent.
 - Keep provider calls outside database transactions; commit extracted memories and operation success together.
-- The initial worker does not retry or recover jobs left running by a crash; add leases, idempotency, and retry limits before running multiple workers in a deployment.
+- Worker claims use expiring leases and atomic database updates; transient failures retry with capped exponential backoff and stop at a configured attempt limit. This is database-backed queueing, not exactly-once processing; extracted writes must remain safe if a worker crashes during completion.
 - Apply bounded request sizes, result limits, and extraction timeouts.
-- Require API-key authentication before exposing the service beyond localhost.
+- Enforce API-key authentication and tenant predicates before every data read/write. Configure TLS, rate limits, key rotation, and a managed secret store before exposing the service publicly.
 
 ## 9. Implementation milestones
 
 1. **Service foundation:** configuration, SQLAlchemy session management, portable schema, and migrations. Complete.
 2. **Memory API:** typed create/get/delete, scoped filters, and lexical search. Complete.
-3. **Episode ingestion:** source event persistence, durable operation records, and a separate worker. Initial slice complete; lease recovery and retries remain.
+3. **Episode ingestion:** source event persistence, durable operation records, and a separate worker. Complete for single-service deployment; lease recovery and bounded retries are implemented.
 4. **Extraction:** pluggable Gemini/OpenRouter model adapters, schema validation, candidate deduplication, provenance, and a synthetic regression eval set are implemented. Confidence policy, cross-episode deduplication, and supersession remain.
 5. **Semantic retrieval:** pluggable embeddings, pgvector storage, hybrid ranking, and retrieval evaluation.
-6. **Deployment readiness:** tenant API keys, retention controls, structured observability, and container deployment.
+6. **Deployment readiness:** hashed tenant API-key authentication, scoped data access, worker lease/retry recovery, optional privacy-conscious Langfuse traces, and Docker Compose deployment reference are implemented. Tenant provider profiles, retention controls, rate limiting, structured metrics/alerts, managed secrets/TLS, backup/restore, and production deployment validation remain.
 
-The **Service foundation** milestone is complete: SQLAlchemy configuration, episode/memory/operation records, Alembic migrations, and a database readiness check. The **Memory API** supports scoped direct creation, retrieval, deletion, and lexical search. Episode ingestion commits a source event and pending operation together; a separately run worker calls the configured Gemini or OpenRouter adapter and stores validated, source-linked memories. The local implementation currently uses SQLite and a single worker. PostgreSQL/pgvector, worker lease recovery, and deployment-scale concurrency remain future work.
+The service implements tenant-scoped API keys, direct memory CRUD/search, asynchronous episode extraction, leased/retrying worker operations, and optional Langfuse tracing. PostgreSQL is the deployment database in the Compose reference; local development can use SQLite. Search is lexical only. The Compose setup is a deployment starting point, not a claim of production readiness: no managed secret store, public TLS ingress, backup/restore procedure, rate limiting, alerting, or load/security validation is included yet.
 
 ## 10. Research notes
 
@@ -181,6 +181,6 @@ These systems use different abstractions; this design borrows patterns, not a ve
 
 ## 11. Memory extraction evaluations
 
-`evals/datasets/memory_extraction_v1.jsonl` is a small synthetic golden set covering stable facts and preferences, procedures, notable episodes, irrelevant conversation, unsupported inferences, duplicates, and prompt-injection/secret-leak cases. `python -m evals.run_memory_extraction` calls the selected provider once per case and writes a JSON report under ignored `.local/evaluations/`; the CLI requires an explicit `--confirm-model-calls` flag. On a provider error it stops early, reports unattempted cases separately, and leaves quality metrics unavailable for cases without model output.
+`evals/datasets/memory_extraction_v1.jsonl` contains 26 synthetic cases covering stable facts and preferences, multiple facts, procedures, episodic events, updates, irrelevant/one-off content, unsupported inferences, duplicates, prompt injection, and synthetic secret leakage. `python -m evals.run_memory_extraction` calls the selected provider once per case and writes a JSON report under ignored `.local/evaluations/`; the CLI requires an explicit `--confirm-model-calls` flag. On a provider error it stops early, reports unattempted cases separately, and leaves quality metrics unavailable for cases without model output.
 
 The initial scorer checks expected facts by type and phrase, allowing one memory to express multiple expected facts or several memories to express them separately. It reports precision, recall, false positives/negatives, invalid model outputs, provider errors, and forbidden-string hits. Deterministic grading is inexpensive and repeatable when the expected facts are known. Phrase matching can still miss valid paraphrases, so the score is a regression signal and each model change should be reviewed with sample outputs. Add cases when product behavior is clarified; keep the dataset synthetic. A future stage can compare models and add a rubric-based judge for qualities that phrase matching cannot score. This follows the general evaluation workflow of using task-specific examples and computation-based metrics when ground truth is available; [Google's evaluation overview](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/evaluation-overview) describes these metric categories and dataset-first comparisons.

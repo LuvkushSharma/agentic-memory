@@ -7,6 +7,7 @@ from sqlalchemy import case, func, literal, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from agentic_memory.api.auth import authenticated_tenant
 from agentic_memory.api.schemas.memories import (
     MemoryCreateRequest,
     MemoryResponse,
@@ -19,11 +20,10 @@ from agentic_memory.database import get_db_session
 from agentic_memory.models import Episode, Memory
 
 router = APIRouter(prefix="/v1/memories", tags=["memories"])
-LOCAL_TENANT_ID = "local"
 
 
-def _scope_filters(scope: MemoryScope) -> list[object]:
-    filters: list[object] = [Memory.tenant_id == LOCAL_TENANT_ID]
+def _scope_filters(scope: MemoryScope, tenant_id: str) -> list[object]:
+    filters: list[object] = [Memory.tenant_id == tenant_id]
     if scope.user_id is not None:
         filters.append(Memory.user_id == scope.user_id)
     if scope.agent_id is not None:
@@ -70,11 +70,12 @@ def _to_response(memory: Memory) -> MemoryResponse:
 @router.post("", response_model=MemoryResponse, status_code=status.HTTP_201_CREATED)
 def create_memory(
     request: MemoryCreateRequest,
+    tenant_id: str = Depends(authenticated_tenant),
     session: Session = Depends(get_db_session),
 ) -> MemoryResponse:
     if request.episode_id is not None:
         episode = session.get(Episode, request.episode_id)
-        if episode is None or episode.tenant_id != LOCAL_TENANT_ID:
+        if episode is None or episode.tenant_id != tenant_id:
             raise HTTPException(status_code=404, detail="Source episode not found")
         if any(
             getattr(episode, key) != expected
@@ -88,7 +89,7 @@ def create_memory(
 
     memory = Memory(
         id=str(uuid4()),
-        tenant_id=LOCAL_TENANT_ID,
+        tenant_id=tenant_id,
         user_id=request.scope.user_id,
         agent_id=request.scope.agent_id,
         session_id=request.scope.session_id,
@@ -113,6 +114,7 @@ def create_memory(
 @router.post("/search", response_model=MemorySearchResponse)
 def search_memories(
     request: MemorySearchRequest,
+    tenant_id: str = Depends(authenticated_tenant),
     session: Session = Depends(get_db_session),
 ) -> MemorySearchResponse:
     tokens = list(dict.fromkeys(re.findall(r"\w+", request.query.casefold())))[:12]
@@ -133,7 +135,7 @@ def search_memories(
 
     now = datetime.now(timezone.utc)
     filters = [
-        *_scope_filters(request.scope),
+        *_scope_filters(request.scope, tenant_id),
         Memory.status == "active",
         or_(Memory.valid_from.is_(None), Memory.valid_from <= now),
         or_(Memory.valid_until.is_(None), Memory.valid_until > now),
@@ -162,11 +164,12 @@ def get_memory(
     user_id: str | None = Query(default=None, min_length=1, max_length=256),
     agent_id: str | None = Query(default=None, min_length=1, max_length=256),
     session_id: str | None = Query(default=None, min_length=1, max_length=256),
+    tenant_id: str = Depends(authenticated_tenant),
     session: Session = Depends(get_db_session),
 ) -> MemoryResponse:
     scope = _scope_from_query(user_id, agent_id, session_id)
     memory = session.scalar(
-        select(Memory).where(Memory.id == memory_id, *_scope_filters(scope))
+        select(Memory).where(Memory.id == memory_id, *_scope_filters(scope, tenant_id))
     )
     if memory is None:
         raise HTTPException(status_code=404, detail="Memory not found")
@@ -179,11 +182,12 @@ def delete_memory(
     user_id: str | None = Query(default=None, min_length=1, max_length=256),
     agent_id: str | None = Query(default=None, min_length=1, max_length=256),
     session_id: str | None = Query(default=None, min_length=1, max_length=256),
+    tenant_id: str = Depends(authenticated_tenant),
     session: Session = Depends(get_db_session),
 ) -> Response:
     scope = _scope_from_query(user_id, agent_id, session_id)
     memory = session.scalar(
-        select(Memory).where(Memory.id == memory_id, *_scope_filters(scope))
+        select(Memory).where(Memory.id == memory_id, *_scope_filters(scope, tenant_id))
     )
     if memory is None:
         raise HTTPException(status_code=404, detail="Memory not found")

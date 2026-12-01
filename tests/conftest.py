@@ -7,10 +7,13 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from agentic_memory.api.routes.memories import LOCAL_TENANT_ID
+from agentic_memory.api.auth import api_key_prefix, hash_api_key
 from agentic_memory.database import get_db_session
 from agentic_memory.main import app
-from agentic_memory.models import Base
+from agentic_memory.models import APIKey, Base
+
+TEST_API_KEY = "am_live_test-key-for-automated-tests"
+TEST_TENANT_ID = "test-tenant"
 
 
 @pytest.fixture
@@ -50,7 +53,20 @@ def client(database: sessionmaker[Session]) -> Iterator[TestClient]:
 
     app.dependency_overrides[get_db_session] = override_get_db_session
     try:
-        with TestClient(app) as test_client:
+        with database() as session:
+            session.add(
+                APIKey(
+                    id="test-api-key-id",
+                    tenant_id=TEST_TENANT_ID,
+                    name="pytest",
+                    key_prefix=api_key_prefix(TEST_API_KEY),
+                    key_hash=hash_api_key(TEST_API_KEY),
+                )
+            )
+            session.commit()
+        with TestClient(
+            app, headers={"Authorization": f"Bearer {TEST_API_KEY}"}
+        ) as test_client:
             yield test_client
     finally:
         app.dependency_overrides.clear()
@@ -58,4 +74,4 @@ def client(database: sessionmaker[Session]) -> Iterator[TestClient]:
 
 @pytest.fixture
 def tenant_id() -> str:
-    return LOCAL_TENANT_ID
+    return TEST_TENANT_ID

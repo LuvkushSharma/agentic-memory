@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from agentic_memory.api.auth import authenticated_tenant
 from agentic_memory.api.schemas.episodes import (
     EpisodeCreateRequest,
     EpisodeIngestResponse,
@@ -15,7 +16,6 @@ from agentic_memory.database import get_db_session
 from agentic_memory.models import Episode, Operation
 
 router = APIRouter(prefix="/v1", tags=["episodes"])
-LOCAL_TENANT_ID = "local"
 
 
 @router.post(
@@ -25,6 +25,7 @@ LOCAL_TENANT_ID = "local"
 )
 def create_episode(
     request: EpisodeCreateRequest,
+    tenant_id: str = Depends(authenticated_tenant),
     session: Session = Depends(get_db_session),
 ) -> EpisodeIngestResponse:
     now = datetime.now(timezone.utc)
@@ -49,7 +50,7 @@ def create_episode(
     operation_id = str(uuid4())
     episode = Episode(
         id=episode_id,
-        tenant_id=LOCAL_TENANT_ID,
+        tenant_id=tenant_id,
         user_id=request.scope.user_id,
         agent_id=request.scope.agent_id,
         session_id=request.scope.session_id,
@@ -61,7 +62,7 @@ def create_episode(
     )
     operation = Operation(
         id=operation_id,
-        tenant_id=LOCAL_TENANT_ID,
+        tenant_id=tenant_id,
         episode_id=episode_id,
         status="pending",
     )
@@ -82,12 +83,13 @@ def create_episode(
 @router.get("/operations/{operation_id}", response_model=OperationResponse)
 def get_operation(
     operation_id: str,
+    tenant_id: str = Depends(authenticated_tenant),
     session: Session = Depends(get_db_session),
 ) -> OperationResponse:
     operation = session.scalar(
         select(Operation).where(
             Operation.id == operation_id,
-            Operation.tenant_id == LOCAL_TENANT_ID,
+            Operation.tenant_id == tenant_id,
         )
     )
     if operation is None:
@@ -99,4 +101,7 @@ def get_operation(
         created_at=operation.created_at,
         finished_at=operation.finished_at,
         error_summary=operation.error_summary,
+        attempt_count=operation.attempt_count,
+        max_attempts=operation.max_attempts,
+        next_attempt_at=operation.next_attempt_at,
     )

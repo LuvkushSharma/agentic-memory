@@ -19,7 +19,7 @@ def candidate(
 def test_checked_in_dataset_is_valid_and_has_unique_case_ids() -> None:
     cases = runner.load_dataset(DATASET)
 
-    assert len(cases) >= 10
+    assert len(cases) >= 25
     assert len({case.id for case in cases}) == len(cases)
     assert any(case.forbidden_contains for case in cases)
     assert any(not case.expected for case in cases)

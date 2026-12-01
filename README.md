@@ -32,7 +32,7 @@ The service is designed to be consumed by independent applications, including a 
 
 ### Current status
 
-The FastAPI service, database configuration, typed persistence schema, migrations, health/readiness checks, scoped memory API, episode ingestion, configurable extraction worker, and an opt-in synthetic extraction eval set are available. Memory search currently uses lexical matching.
+The FastAPI service, PostgreSQL/SQLite persistence, tenant API-key authentication, scoped memory API, episode ingestion, leased/retrying extraction worker, optional privacy-conscious Langfuse tracing, and synthetic extraction evals are available. Memory search currently uses lexical matching.
 
 ## Architecture
 
@@ -98,6 +98,14 @@ python -m agentic_memory.worker
 
 The API stores episodes and returns an operation ID immediately. The worker reads pending operations, asks the configured provider to extract memories, and stores the results. Keep both processes running while trying episode ingestion.
 
+Every data API request requires a tenant API key. After applying migrations, create a local key:
+
+```bash
+python -m agentic_memory.admin create-api-key --tenant-id local --name local-development
+```
+
+The command prints the bearer key once. Store it in a local secret store and send it as `Authorization: Bearer <key>`; the service database stores only its SHA-256 hash. Revoke a key with `python -m agentic_memory.admin revoke-api-key --prefix <printed-prefix>`.
+
 Open [the health endpoint](http://127.0.0.1:8000/health) to confirm the service is running, [the readiness endpoint](http://127.0.0.1:8000/ready) to check storage connectivity, or explore the generated [interactive API page](http://127.0.0.1:8000/docs).
 
 <details>
@@ -108,6 +116,7 @@ Submit a source event. This example is synthetic; the raw event is sent to the c
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/episodes \
   -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <your-api-key>' \
   -d '{"scope":{"user_id":"user-123"},"source":"conversation","content":"I prefer Python for backend services. I usually use FastAPI."}'
 ```
 
@@ -118,6 +127,7 @@ You can still create a memory directly:
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/memories \
   -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <your-api-key>' \
   -d '{"scope":{"user_id":"user-123"},"memory_type":"semantic","content":"The user prefers Python for backend services."}'
 ```
 
@@ -126,10 +136,11 @@ Search within that user's scope. The current lexical search matches words in the
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/memories/search \
   -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <your-api-key>' \
   -d '{"scope":{"user_id":"user-123"},"query":"Python backend preferences"}'
 ```
 
-The current local-development API uses a single `local` tenant. Add tenant authentication before exposing it to other users or networks.
+The local setup uses a tenant API key created by the admin CLI. The compose file binds the API to localhost; TLS termination, production secret management, backups, and public ingress controls must be configured for a real deployment.
 
 </details>
 
@@ -157,11 +168,11 @@ FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while 
 
 ## Configuration
 
-Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` selects `google` or `openrouter`, and `MEMORY_LLM_MODEL` selects that provider's model. Set the corresponding API key variable. Changing these values switches extraction providers without changing the API. Do not send private conversation data to an external provider until you have reviewed its data-use terms. See [the HLD](docs/architecture.md) for future per-tenant configuration.
+Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` selects `google` or `openrouter`, and `MEMORY_LLM_MODEL` selects that provider's model. Set the corresponding API key variable. Changing these values switches extraction providers without changing the API. Optional Langfuse tracing starts when both `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are configured. Traces record request method/status, opaque episode/operation IDs, model/provider, and memory counts/types; raw episode text and memory contents are not exported. Do not send private conversation data to an external model provider until you have reviewed its data-use terms. See [the HLD](docs/architecture.md) for the remaining deployment requirements.
 
 ## Model evaluations
 
-The synthetic extraction eval set checks memory type, expected facts, extractions from one-time conversation, duplicate outputs, and synthetic secret leakage. Run it from the repository root:
+The 26-case synthetic extraction eval set checks memory types, multiple facts, episodic and procedural memories, updated preferences, one-time instructions, unsupported inferences, duplicates, prompt injection, and synthetic secret leakage. Run it from the repository root:
 
 ```bash
 python -m evals.run_memory_extraction --confirm-model-calls --limit 3
@@ -180,15 +191,35 @@ python -m pytest
 
 Tests use an isolated in-memory SQLite database and mocked model responses. They do not call Gemini or OpenRouter.
 
+## Containerized PostgreSQL deployment
+
+The Compose setup runs PostgreSQL, a one-shot migration, the API, and one worker in separate containers. It is a production-like deployment reference; add a managed secret store, TLS ingress, backups, and alerting before serving public traffic.
+
+```bash
+cp -n .env.example .env
+```
+
+Set the LLM provider/model/key and set `POSTGRES_PASSWORD` to a random URL-safe value. Then start the services and provision a tenant API key:
+
+```bash
+docker compose up --build -d
+docker compose run --rm api python -m agentic_memory.admin create-api-key --tenant-id local --name local-development
+```
+
+The command prints the API key once. The API is bound to `127.0.0.1:8000`; the database is not published on a host port. `docker compose logs -f api worker` follows service logs. Langfuse tracing remains disabled until both Langfuse keys are configured.
+
 ## Roadmap
 
 - [x] Repository scaffold and FastAPI health endpoint
 - [x] Memory and episode data model with persistence
 - [x] Scoped memory create/get/delete API and lexical search
 - [x] Episode ingestion, durable extraction operation, and Gemini/OpenRouter provider adapters
+- [x] Tenant API-key authentication and worker retry/lease recovery
+- [x] Optional Langfuse tracing without raw episode or memory content
+- [x] 26-case synthetic extraction eval set
 - [ ] Provider-profile management and protected per-tenant credentials
 - [ ] Hybrid retrieval with embeddings and metadata filters
-- [ ] Authentication, observability, and deployment guidance
+- [ ] Retention controls, rate limiting, backup/restore, and managed deployment
 
 ## License
 

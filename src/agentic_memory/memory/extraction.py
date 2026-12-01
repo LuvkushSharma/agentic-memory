@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agentic_memory.config import LLMSettings, get_llm_settings
 from agentic_memory.models import Episode
+from agentic_memory.observability import observation
 
 MemoryType = Literal["episodic", "semantic", "procedural"]
 
@@ -45,6 +46,12 @@ def _parse_extraction_output(content: str | None) -> list[MemoryCandidate]:
     except ValidationError as exc:
         raise InvalidExtractionOutput("The model returned invalid extraction data") from exc
     return result.memories
+
+
+def _usage_details(input_tokens: object, output_tokens: object) -> dict[str, int] | None:
+    if isinstance(input_tokens, int) and isinstance(output_tokens, int):
+        return {"input": input_tokens, "output": output_tokens}
+    return None
 
 
 class MemoryExtractor(Protocol):
@@ -89,22 +96,44 @@ class GoogleMemoryExtractor:
             },
             "required": ["memories"],
         }
-        response = self._client.models.generate_content(
+        with observation(
+            "memory.extraction.model_call",
+            as_type="generation",
             model=self._model,
-            contents=(
-                f"Event source: {episode.source}\n"
-                f"Event time: {episode.occurred_at.isoformat()}\n"
-                f"Event text:\n{episode.content}"
-            ),
-            config=self._types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                response_json_schema=response_schema,
-                temperature=0,
-                max_output_tokens=1_500,
-            ),
-        )
-        return _parse_extraction_output(response.text)
+            input_metadata={"episode_id": episode.id},
+            metadata={"provider": "google"},
+        ) as generation:
+            response = self._client.models.generate_content(
+                model=self._model,
+                contents=(
+                    f"Event source: {episode.source}\n"
+                    f"Event time: {episode.occurred_at.isoformat()}\n"
+                    f"Event text:\n{episode.content}"
+                ),
+                config=self._types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    response_json_schema=response_schema,
+                    temperature=0,
+                    max_output_tokens=1_500,
+                ),
+            )
+            memories = _parse_extraction_output(response.text)
+            if generation is not None:
+                usage = getattr(response, "usage_metadata", None)
+                generation.update(
+                    output={
+                        "memory_count": len(memories),
+                        "memory_types": sorted({memory.memory_type for memory in memories}),
+                    },
+                    usage_details=_usage_details(
+                        getattr(usage, "prompt_token_count", None),
+                        getattr(usage, "candidates_token_count", None),
+                    )
+                    if usage is not None
+                    else None,
+                )
+            return memories
 
     def close(self) -> None:
         self._client.close()
@@ -121,28 +150,56 @@ class OpenRouterMemoryExtractor:
         self._model = settings.model
 
     def extract(self, episode: Episode) -> list[MemoryCandidate]:
-        completion = self._client.chat.completions.create(
+        with observation(
+            "memory.extraction.model_call",
+            as_type="generation",
             model=self._model,
-            temperature=0,
-            max_tokens=1_500,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": SYSTEM_INSTRUCTION},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Event source: {episode.source}\n"
-                        f"Event time: {episode.occurred_at.isoformat()}\n"
-                        f"Event text:\n{episode.content}\n\n"
-                        'Return an object with a "memories" array. Each item must '
-                        'contain "memory_type", "content", and "confidence".'
-                    ),
-                },
-            ],
-        )
-        if not completion.choices:
-            return _parse_extraction_output(None)
-        return _parse_extraction_output(completion.choices[0].message.content)
+            input_metadata={"episode_id": episode.id},
+            metadata={"provider": "openrouter"},
+        ) as generation:
+            completion = self._client.chat.completions.create(
+                model=self._model,
+                temperature=0,
+                max_tokens=1_500,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": SYSTEM_INSTRUCTION},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Event source: {episode.source}\n"
+                            f"Event time: {episode.occurred_at.isoformat()}\n"
+                            f"Event text:\n{episode.content}\n\n"
+                            'Return an object with a "memories" array. Each item must '
+                            'contain "memory_type", "content", and "confidence".'
+                        ),
+                    },
+                ],
+            )
+            if not completion.choices:
+                return _parse_extraction_output(None)
+            memories = _parse_extraction_output(completion.choices[0].message.content)
+            if generation is not None:
+                usage = getattr(completion, "usage", None)
+                update: dict[str, object] = {
+                    "output": {
+                        "memory_count": len(memories),
+                        "memory_types": sorted({memory.memory_type for memory in memories}),
+                    }
+                }
+                actual_model = getattr(completion, "model", None)
+                if isinstance(actual_model, str) and actual_model:
+                    update["model"] = actual_model
+                usage_details = _usage_details(
+                    getattr(usage, "prompt_tokens", None),
+                    getattr(usage, "completion_tokens", None),
+                )
+                if usage_details is not None:
+                    update["usage_details"] = usage_details
+                generation.update(
+                    **update
+                )
+            return memories
 
     def close(self) -> None:
         self._client.close()

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
@@ -118,6 +118,110 @@ def test_worker_records_safe_failure_and_does_not_store_provider_error(
     assert "secret-key" not in (operation.error_summary or "")
     assert "secret-key" not in caplog.text
     assert memories == []
+
+
+def test_worker_schedules_transient_provider_retry_and_succeeds_next_attempt(
+    database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    operation_id = seed_operation(database)
+    monkeypatch.setattr(worker, "SessionFactory", database)
+    monkeypatch.setattr(worker, "_retry_delay_seconds", lambda _attempt: 15)
+    extractor = StubExtractor()
+
+    class TemporaryProviderError(RuntimeError):
+        code = 503
+
+    extractor.error = TemporaryProviderError("temporary provider failure")
+    assert worker.process_one_operation(extractor) is True
+
+    with database() as session:
+        operation = session.get(Operation, operation_id)
+        assert operation is not None
+        assert operation.status == "pending"
+        assert operation.attempt_count == 1
+        assert operation.next_attempt_at is not None
+        assert operation.lease_expires_at is None
+        assert "temporary provider failure" not in (operation.error_summary or "")
+        operation.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        session.commit()
+
+    extractor.error = None
+    assert worker.process_one_operation(extractor) is True
+    with database() as session:
+        operation = session.get(Operation, operation_id)
+    assert operation is not None
+    assert operation.status == "succeeded"
+    assert operation.attempt_count == 2
+
+
+def test_worker_reclaims_operation_after_expired_lease(
+    database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    operation_id = seed_operation(database)
+    monkeypatch.setattr(worker, "SessionFactory", database)
+    with database.begin() as session:
+        operation = session.get(Operation, operation_id)
+        assert operation is not None
+        operation.status = "running"
+        operation.attempt_count = 1
+        operation.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    assert worker.process_one_operation(StubExtractor()) is True
+    with database() as session:
+        operation = session.get(Operation, operation_id)
+    assert operation is not None
+    assert operation.status == "succeeded"
+    assert operation.attempt_count == 2
+    assert operation.lease_expires_at is None
+
+
+def test_worker_fails_expired_lease_after_attempt_budget(
+    database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    operation_id = seed_operation(database)
+    monkeypatch.setattr(worker, "SessionFactory", database)
+    with database.begin() as session:
+        operation = session.get(Operation, operation_id)
+        assert operation is not None
+        operation.status = "running"
+        operation.attempt_count = 3
+        operation.max_attempts = 3
+        operation.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    assert worker.process_one_operation(StubExtractor()) is False
+
+    with database() as session:
+        operation = session.get(Operation, operation_id)
+    assert operation is not None
+    assert operation.status == "failed"
+    assert operation.lease_expires_at is None
+    assert operation.error_summary == "Worker lease expired after the maximum attempts."
+
+
+def test_worker_stops_retrying_after_max_attempts(
+    database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    operation_id = seed_operation(database)
+    monkeypatch.setattr(worker, "SessionFactory", database)
+    with database.begin() as session:
+        operation = session.get(Operation, operation_id)
+        assert operation is not None
+        operation.attempt_count = 2
+        operation.max_attempts = 3
+    extractor = StubExtractor()
+
+    class TemporaryProviderError(RuntimeError):
+        status_code = 503
+
+    extractor.error = TemporaryProviderError("temporary provider failure")
+    assert worker.process_one_operation(extractor) is True
+
+    with database() as session:
+        operation = session.get(Operation, operation_id)
+    assert operation is not None
+    assert operation.status == "failed"
+    assert operation.attempt_count == 3
+    assert operation.next_attempt_at is None
 
 
 def test_worker_returns_false_when_there_is_no_pending_work(

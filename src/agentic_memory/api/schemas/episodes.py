@@ -41,3 +41,6 @@ class OperationResponse(BaseModel):
     created_at: datetime
     finished_at: datetime | None
     error_summary: str | None
+    attempt_count: int
+    max_attempts: int
+    next_attempt_at: datetime | None
