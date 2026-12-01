@@ -25,6 +25,20 @@ class StubExtractor:
         pass
 
 
+class StubEmbeddingProvider:
+    model = "test-embedding-model"
+    dimensions = 768
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0] + [0.0] * 767 for _ in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return [1.0] + [0.0] * 767
+
+    def close(self) -> None:
+        pass
+
+
 def seed_operation(database: sessionmaker[Session]) -> str:
     episode = Episode(
         id="episode-worker",
@@ -64,7 +78,7 @@ def test_worker_saves_scoped_provenance_linked_memories_atomically(
         ]
     )
 
-    assert worker.process_one_operation(extractor) is True
+    assert worker.process_one_operation(extractor, StubEmbeddingProvider()) is True
 
     with database() as session:
         operation = session.get(Operation, operation_id)
@@ -79,6 +93,12 @@ def test_worker_saves_scoped_provenance_linked_memories_atomically(
     assert memories[0].agent_id == "agent-worker"
     assert memories[0].attributes == {"extraction_operation_id": operation_id}
     assert extractor.episodes[0].content == "I prefer Python."
+    with database() as session:
+        from agentic_memory.models import MemoryEmbedding
+
+        vector = session.get(MemoryEmbedding, memories[0].id)
+    assert vector is not None
+    assert vector.model == "test-embedding-model"
 
 
 def test_worker_marks_empty_extraction_succeeded_without_memories(
@@ -87,7 +107,7 @@ def test_worker_marks_empty_extraction_succeeded_without_memories(
     operation_id = seed_operation(database)
     monkeypatch.setattr(worker, "SessionFactory", database)
 
-    assert worker.process_one_operation(StubExtractor()) is True
+    assert worker.process_one_operation(StubExtractor(), StubEmbeddingProvider()) is True
 
     with database() as session:
         operation = session.get(Operation, operation_id)
@@ -107,7 +127,7 @@ def test_worker_records_safe_failure_and_does_not_store_provider_error(
     extractor = StubExtractor()
     extractor.error = RuntimeError("secret-key and raw event details")
 
-    assert worker.process_one_operation(extractor) is True
+    assert worker.process_one_operation(extractor, StubEmbeddingProvider()) is True
 
     with database() as session:
         operation = session.get(Operation, operation_id)
@@ -132,7 +152,7 @@ def test_worker_schedules_transient_provider_retry_and_succeeds_next_attempt(
         code = 503
 
     extractor.error = TemporaryProviderError("temporary provider failure")
-    assert worker.process_one_operation(extractor) is True
+    assert worker.process_one_operation(extractor, StubEmbeddingProvider()) is True
 
     with database() as session:
         operation = session.get(Operation, operation_id)
@@ -146,7 +166,7 @@ def test_worker_schedules_transient_provider_retry_and_succeeds_next_attempt(
         session.commit()
 
     extractor.error = None
-    assert worker.process_one_operation(extractor) is True
+    assert worker.process_one_operation(extractor, StubEmbeddingProvider()) is True
     with database() as session:
         operation = session.get(Operation, operation_id)
     assert operation is not None
@@ -166,7 +186,7 @@ def test_worker_reclaims_operation_after_expired_lease(
         operation.attempt_count = 1
         operation.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
 
-    assert worker.process_one_operation(StubExtractor()) is True
+    assert worker.process_one_operation(StubExtractor(), StubEmbeddingProvider()) is True
     with database() as session:
         operation = session.get(Operation, operation_id)
     assert operation is not None
@@ -188,7 +208,7 @@ def test_worker_fails_expired_lease_after_attempt_budget(
         operation.max_attempts = 3
         operation.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
 
-    assert worker.process_one_operation(StubExtractor()) is False
+    assert worker.process_one_operation(StubExtractor(), StubEmbeddingProvider()) is False
 
     with database() as session:
         operation = session.get(Operation, operation_id)
@@ -214,7 +234,7 @@ def test_worker_stops_retrying_after_max_attempts(
         status_code = 503
 
     extractor.error = TemporaryProviderError("temporary provider failure")
-    assert worker.process_one_operation(extractor) is True
+    assert worker.process_one_operation(extractor, StubEmbeddingProvider()) is True
 
     with database() as session:
         operation = session.get(Operation, operation_id)
@@ -229,4 +249,4 @@ def test_worker_returns_false_when_there_is_no_pending_work(
 ) -> None:
     monkeypatch.setattr(worker, "SessionFactory", database)
 
-    assert worker.process_one_operation(StubExtractor()) is False
+    assert worker.process_one_operation(StubExtractor(), StubEmbeddingProvider()) is False

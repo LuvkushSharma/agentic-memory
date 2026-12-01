@@ -1,7 +1,7 @@
 # Agentic Memory — High-Level Design
 
-**Status:** v1 API, tenant-key authentication, worker leases/retries, optional Langfuse tracing, container deployment reference, and 26-case synthetic eval set implemented. Production hardening items remain listed below.
-**Last reviewed:** 2026-12-01
+**Status:** v1 API, tenant-key authentication, worker leases/retries, semantic/hybrid retrieval, optional Langfuse tracing, container deployment reference, and synthetic evals implemented. Production hardening items remain listed below.
+**Last reviewed:** 2026-12-02
 
 ## 1. Purpose
 
@@ -37,7 +37,7 @@ The design keeps source events and reusable memories distinct. This allows the s
 | Source records | Store episodes separately from derived memories and link them by ID | Preserves event context and provenance without treating every transcript turn as a durable fact. |
 | Retrieval | Scope filters first, then hybrid lexical/vector ranking and recency | Exact terms, meaning, time, and caller scope solve different retrieval problems. The first implementation may ship lexical retrieval before embeddings are configured. |
 | Extraction | Provider-neutral `MemoryExtractor` interface | Model choice can change without changing the API or stored memory contract. |
-| Embeddings | Provider-neutral `EmbeddingProvider` interface; record model and dimensions with each embedding | Prevents silently mixing vectors created by incompatible models. |
+| Embeddings | Provider-neutral `EmbeddingProvider` interface; Google Gemini `gemini-embedding-001` is the first adapter; use 768 dimensions and record model/dimensions for every vector | 768 dimensions fit pgvector's HNSW indexing limit; fixed dimensions avoid comparing incompatible vector sizes. A model change requires a full re-embedding operation. |
 | Async work | PostgreSQL-backed job/outbox table and a separate worker; no Kafka in v1 | Extraction can be slow, while a durable database job avoids an extra broker and can be scaled independently from the API. |
 | Authentication | High-entropy bearer API keys map callers to a tenant; only a hash and lookup prefix are stored | Prevents callers from selecting another tenant by changing request data. Keys are provisioned/revoked through an operator CLI and tenant identity comes from the credential. |
 | Extraction model configuration | A provider adapter will resolve a tenant-owned model profile; local development may use one provider key from environment variables | Applications can change provider/model without coupling memory records or agent identity to one vendor. Credentials must not be selected by an untrusted actor ID or stored as plaintext in memory records. |
@@ -46,7 +46,11 @@ The API now authenticates all data routes with tenant-scoped bearer keys. Health
 
 The extraction worker still reads one provider/model pair and its key from `.env`. This is not a per-customer credential store. A later tenant-owned provider profile will select the provider and model, and a secret manager or encrypted credential store will resolve its key. An agent/actor identifier can select a profile only within the authenticated tenant. This supports switching models without treating an actor ID as proof of identity.
 
-Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [pgvector](https://github.com/pgvector/pgvector), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html), [Gemini API key setup](https://ai.google.dev/gemini-api/docs/get-started), [Gemini structured output](https://ai.google.dev/gemini-api/docs/structured-output), [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing), [OpenRouter authentication](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request), [OpenRouter free models and limits](https://openrouter.ai/collections/free-models), and [OWASP secrets management guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
+The embedding model is configured independently from the extraction LLM. `GEMINI_API_KEY` is currently used to embed memory text at write time and the query at semantic-search time. Stored vectors live in `memory_embeddings`, with their model and dimension recorded. PostgreSQL uses pgvector cosine distance and an HNSW index; deployment databases must have the pgvector extension version 0.8 or newer available to the migration role. SQLite uses JSON vectors and in-process cosine ranking for local development only. The API defaults to hybrid search, combining lexical and semantic rankings with reciprocal-rank fusion (RRF), which does not assume that term counts and cosine similarity share a score scale. A lexical-only mode remains available for exact terms and does not make a query embedding call.
+
+Embedding generation sends memory text and semantic/hybrid queries to Google. Check provider data-use terms before embedding private data. Langfuse metadata contains only embedding model, task, dimensions, and text/vector counts.
+
+Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [pgvector](https://github.com/pgvector/pgvector), [pgvector's SQLAlchemy adapter](https://github.com/pgvector/pgvector-python), [Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html), [Gemini API key setup](https://ai.google.dev/gemini-api/docs/get-started), [Gemini structured output](https://ai.google.dev/gemini-api/docs/structured-output), [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing), [OpenRouter authentication](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request), [OpenRouter free models and limits](https://openrouter.ai/collections/free-models), and [OWASP secrets management guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
 
 ## 4. Memory taxonomy and record model
 
@@ -93,6 +97,7 @@ flowchart TB
     Worker --> Extractor
     Worker --> Embedder
     Worker -->|source-linked memories + embeddings| DB
+    API -->|query embedding| Embedder
     API --> Retriever
     Retriever --> DB
     Retriever -->|ranked memories + provenance| API
@@ -121,9 +126,10 @@ An application may create a reviewed/explicit memory directly. The API validates
 ### Retrieval
 
 1. The caller submits a query, at least one user/agent/session scope value, optional memory types, and a bounded result limit.
-2. The service applies tenant and scope filters before ranking.
-3. The planned retriever combines lexical and vector relevance with recency; the current implementation uses lexical term matching and recency, and returns selected records with their provenance.
-4. The calling agent decides how to place the returned memories into its prompt.
+2. The service authenticates the tenant and applies tenant/scope, lifecycle, validity-time, and memory-type filters.
+3. `mode=lexical` ranks by matching terms; `mode=semantic` embeds the query and ranks stored vectors by cosine similarity; `mode=hybrid` combines both rankings with RRF. Search results include the chosen mode and ranking score.
+4. PostgreSQL uses pgvector's HNSW index with iterative scans and tenant predicates; SQLite computes cosine similarity in process for small local datasets.
+5. The calling agent decides how to place the returned memories into its prompt.
 
 The service does not automatically inject results into an LLM prompt. Keeping this decision with the caller makes the API usable by different runtimes.
 
@@ -137,7 +143,7 @@ All data endpoints require `Authorization: Bearer <api-key>` over HTTPS outside 
 | `GET` | `/ready` | Readiness check including storage connectivity. |
 | `POST` | `/v1/episodes` | Persist an episode and enqueue extraction; return `202` plus operation ID. |
 | `POST` | `/v1/memories` | Create an explicit typed memory synchronously. |
-| `POST` | `/v1/memories/search` | Search using a query, required scope, optional types/time filters, and result limit. |
+| `POST` | `/v1/memories/search` | Hybrid search by default; accepts `mode=semantic` or `mode=lexical`, required scope, optional memory types, and result limit. |
 | `GET` | `/v1/memories/{memory_id}` | Fetch one memory inside the authenticated tenant and supplied scope. |
 | `DELETE` | `/v1/memories/{memory_id}` | Delete one memory inside the authenticated tenant and supplied scope. |
 | `GET` | `/v1/operations/{operation_id}` | Read extraction status and safe error information. |
@@ -149,6 +155,8 @@ The current endpoints validate request/response schemas through generated OpenAP
 - Derive tenant scope from API credentials. Enforce tenant and user/agent/session predicates on every read and write.
 - Store only the episode content required by extraction and provenance; make retention configurable and document deletion behavior.
 - Keep model/provider keys in environment configuration or a secret manager, never in source control.
+- Memory content and semantic/hybrid search queries are sent to the configured embedding provider; document consent, provider terms, and retention before processing private data.
+- PostgreSQL's approximate neighbor index is shared across tenants, while tenant filters are applied in every query. This enforces result isolation; a shared HNSW index can still affect recall/performance between tenants, so high-scale deployments may need tenant partitioning or separate indexes.
 - Do not log raw conversation text or credentials. Log IDs, operation state, latency, and provider error categories.
 - Optional Langfuse tracing covers API requests and extraction operations when both keys are configured. Export only route/method/status, opaque IDs, provider/model, and counts/types; raw episode text and memory content are excluded.
 - Use database transactions so an episode and its extraction job cannot become inconsistent.
@@ -163,10 +171,10 @@ The current endpoints validate request/response schemas through generated OpenAP
 2. **Memory API:** typed create/get/delete, scoped filters, and lexical search. Complete.
 3. **Episode ingestion:** source event persistence, durable operation records, and a separate worker. Complete for single-service deployment; lease recovery and bounded retries are implemented.
 4. **Extraction:** pluggable Gemini/OpenRouter model adapters, schema validation, candidate deduplication, provenance, and a synthetic regression eval set are implemented. Confidence policy, cross-episode deduplication, and supersession remain.
-5. **Semantic retrieval:** pluggable embeddings, pgvector storage, hybrid ranking, and retrieval evaluation.
+5. **Semantic retrieval:** Gemini embedding adapter, versioned vector persistence, pgvector/HNSW cosine retrieval, SQLite development fallback, lexical/semantic/hybrid modes, RRF fusion, backfill command, and retrieval evaluation are implemented. Tenant-specific embedding profiles and zero-downtime model migrations remain.
 6. **Deployment readiness:** hashed tenant API-key authentication, scoped data access, worker lease/retry recovery, optional privacy-conscious Langfuse traces, and Docker Compose deployment reference are implemented. Tenant provider profiles, retention controls, rate limiting, structured metrics/alerts, managed secrets/TLS, backup/restore, and production deployment validation remain.
 
-The service implements tenant-scoped API keys, direct memory CRUD/search, asynchronous episode extraction, leased/retrying worker operations, and optional Langfuse tracing. PostgreSQL is the deployment database in the Compose reference; local development can use SQLite. Search is lexical only. The Compose setup is a deployment starting point, not a claim of production readiness: no managed secret store, public TLS ingress, backup/restore procedure, rate limiting, alerting, or load/security validation is included yet.
+The service implements tenant-scoped API keys, direct memory CRUD, asynchronous episode extraction, leased/retrying worker operations, lexical/vector/hybrid search, and optional Langfuse tracing. New memories receive vectors at write time and the worker stores extracted memories and vectors in one transaction. A batched operator command backfills old memories or refreshes vectors after a model change. PostgreSQL uses pgvector/HNSW; local SQLite calculates cosine similarity in Python and is intended only for small development datasets. The Compose setup is a deployment starting point, not a claim of production readiness: no managed secret store, public TLS ingress, backup/restore procedure, rate limiting, alerting, or load/security validation is included yet.
 
 ## 10. Research notes
 
@@ -184,3 +192,7 @@ These systems use different abstractions; this design borrows patterns, not a ve
 `evals/datasets/memory_extraction_v1.jsonl` contains 26 synthetic cases covering stable facts and preferences, multiple facts, procedures, episodic events, updates, irrelevant/one-off content, unsupported inferences, duplicates, prompt injection, and synthetic secret leakage. `python -m evals.run_memory_extraction` calls the selected provider once per case and writes a JSON report under ignored `.local/evaluations/`; the CLI requires an explicit `--confirm-model-calls` flag. On a provider error it stops early, reports unattempted cases separately, and leaves quality metrics unavailable for cases without model output.
 
 The initial scorer checks expected facts by type and phrase, allowing one memory to express multiple expected facts or several memories to express them separately. It reports precision, recall, false positives/negatives, invalid model outputs, provider errors, and forbidden-string hits. Deterministic grading is inexpensive and repeatable when the expected facts are known. Phrase matching can still miss valid paraphrases, so the score is a regression signal and each model change should be reviewed with sample outputs. Add cases when product behavior is clarified; keep the dataset synthetic. A future stage can compare models and add a rubric-based judge for qualities that phrase matching cannot score. This follows the general evaluation workflow of using task-specific examples and computation-based metrics when ground truth is available; [Google's evaluation overview](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/evaluation-overview) describes these metric categories and dataset-first comparisons.
+
+## 12. Semantic retrieval evaluations
+
+`evals/datasets/memory_retrieval_v1.jsonl` contains 12 synthetic cases covering paraphrases, preferences, procedures, event causes, technical facts, user/agent distinctions, and hard negatives. The opt-in runner embeds candidate memories and queries, then reports hit rate at 3, mean reciprocal rank, and precision at 3. Run it with `python -m evals.run_memory_retrieval --confirm-model-calls`; it sends synthetic data to Google and writes a report under ignored `.local/evaluations/`. These metrics compare ranked results to known relevant memories; they are not a substitute for reviewing retrieval quality on representative, consented application data.

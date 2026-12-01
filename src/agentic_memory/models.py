@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from pgvector.sqlalchemy import Vector
 
 
 def utc_now() -> datetime:
@@ -111,6 +112,29 @@ class Memory(Base):
     )
     attributes: Mapped[dict[str, object]] = mapped_column(
         "metadata", JSON, nullable=False, default=dict
+    )
+
+
+class MemoryEmbedding(Base):
+    """Versioned semantic vector stored separately from user-facing memory."""
+
+    __tablename__ = "memory_embeddings"
+    __table_args__ = (
+        CheckConstraint("dimensions = 768", name="ck_memory_embeddings_dimensions"),
+        Index("ix_memory_embeddings_tenant", "tenant_id"),
+    )
+
+    memory_id: Mapped[str] = mapped_column(
+        ForeignKey("memories.id", ondelete="CASCADE"), primary_key=True
+    )
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    dimensions: Mapped[int] = mapped_column(nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(
+        Vector(768).with_variant(JSON, "sqlite"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
     )
 
 

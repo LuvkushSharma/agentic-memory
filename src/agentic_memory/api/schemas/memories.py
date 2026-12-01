@@ -76,14 +76,20 @@ class MemorySearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2_000)
     scope: MemoryScope
     memory_types: list[MemoryType] | None = None
+    mode: Literal["lexical", "semantic", "hybrid"] = Field(
+        default="hybrid",
+        description="Hybrid combines lexical and vector rankings; lexical matches terms only.",
+    )
     limit: int = Field(default=10, ge=1, le=50)
 
 
 class MemorySearchItem(MemoryResponse):
-    score: float
+    score: float = Field(
+        description="Mode-specific ranking score: term overlap, cosine similarity, or RRF."
+    )
 
 
 class MemorySearchResponse(BaseModel):
     query: str
-    retrieval_method: Literal["lexical"] = "lexical"
+    retrieval_method: Literal["lexical", "semantic", "hybrid"]
     results: list[MemorySearchItem]

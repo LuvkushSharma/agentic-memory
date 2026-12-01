@@ -11,7 +11,8 @@ from sqlalchemy.orm import Session
 
 from agentic_memory.database import SessionFactory
 from agentic_memory.memory.extraction import MemoryExtractor, create_memory_extractor
-from agentic_memory.models import Episode, Memory, Operation
+from agentic_memory.memory.embeddings import EmbeddingProvider, close_embedding_provider, get_embedding_provider
+from agentic_memory.models import Episode, Memory, MemoryEmbedding, Operation
 from agentic_memory.observability import flush_traces, observation
 
 logger = logging.getLogger("agentic_memory.worker")
@@ -100,7 +101,11 @@ def _claim_next_operation() -> str | None:
         return operation_id if result.rowcount == 1 else None
 
 
-def _process_operation(operation_id: str, extractor: MemoryExtractor) -> None:
+def _process_operation(
+    operation_id: str,
+    extractor: MemoryExtractor,
+    embedding_provider: EmbeddingProvider,
+) -> None:
     with SessionFactory() as session:
         operation = session.get(Operation, operation_id)
         episode = session.get(Episode, operation.episode_id) if operation else None
@@ -124,13 +129,18 @@ def _process_operation(operation_id: str, extractor: MemoryExtractor) -> None:
     # do not keep database locks open.
     episode_copy = Episode(**episode_snapshot)
     candidates = extractor.extract(episode_copy)
+    vectors = embedding_provider.embed_documents([candidate.content for candidate in candidates])
+    if len(vectors) != len(candidates):
+        raise ValueError("Embedding provider returned an unexpected result count")
     seen: set[tuple[str, str]] = set()
     memories: list[Memory] = []
-    for candidate in candidates:
+    memory_vectors: list[list[float]] = []
+    for candidate, vector in zip(candidates, vectors, strict=True):
         identity = (candidate.memory_type, candidate.content.casefold())
         if identity in seen:
             continue
         seen.add(identity)
+        memory_vectors.append(vector)
         memories.append(
             Memory(
                 id=str(uuid4()),
@@ -151,6 +161,18 @@ def _process_operation(operation_id: str, extractor: MemoryExtractor) -> None:
         if operation is None or operation.status != "running":
             return
         session.add_all(memories)
+        session.add_all(
+            [
+                MemoryEmbedding(
+                    memory_id=memory.id,
+                    tenant_id=memory.tenant_id,
+                    model=embedding_provider.model,
+                    dimensions=embedding_provider.dimensions,
+                    embedding=vector,
+                )
+                for memory, vector in zip(memories, memory_vectors, strict=True)
+            ]
+        )
         operation.status = "succeeded"
         operation.finished_at = datetime.now(timezone.utc)
         operation.error_summary = None
@@ -158,7 +180,9 @@ def _process_operation(operation_id: str, extractor: MemoryExtractor) -> None:
         operation.lease_expires_at = None
 
 
-def process_one_operation(extractor: MemoryExtractor) -> bool:
+def process_one_operation(
+    extractor: MemoryExtractor, embedding_provider: EmbeddingProvider
+) -> bool:
     operation_id = _claim_next_operation()
     if operation_id is None:
         return False
@@ -167,7 +191,7 @@ def process_one_operation(extractor: MemoryExtractor) -> bool:
             "memory.worker.operation",
             input_metadata={"operation_id": operation_id},
         ) as span:
-            _process_operation(operation_id, extractor)
+            _process_operation(operation_id, extractor, embedding_provider)
             if span is not None:
                 span.update(output={"status": "succeeded"})
     except Exception as exc:
@@ -200,13 +224,15 @@ def process_one_operation(extractor: MemoryExtractor) -> bool:
 def run_worker() -> None:
     logging.basicConfig(level=logging.INFO)
     extractor = create_memory_extractor()
+    embedding_provider = get_embedding_provider()
     logger.info("Memory extraction worker started")
     try:
         while True:
-            if not process_one_operation(extractor):
+            if not process_one_operation(extractor, embedding_provider):
                 time.sleep(POLL_INTERVAL_SECONDS)
     finally:
         extractor.close()
+        close_embedding_provider()
         flush_traces()
 
 

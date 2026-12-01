@@ -1,9 +1,7 @@
-import re
-from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import case, func, literal, or_, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -17,7 +15,13 @@ from agentic_memory.api.schemas.memories import (
     MemorySearchResponse,
 )
 from agentic_memory.database import get_db_session
-from agentic_memory.models import Episode, Memory
+from agentic_memory.memory.embeddings import embedding_provider_dependency
+from agentic_memory.memory.retrieval import (
+    lexical_search,
+    reciprocal_rank_fusion,
+    semantic_search,
+)
+from agentic_memory.models import Episode, Memory, MemoryEmbedding
 
 router = APIRouter(prefix="/v1/memories", tags=["memories"])
 
@@ -87,6 +91,15 @@ def create_memory(
         ):
             raise HTTPException(status_code=422, detail="Memory scope must match source episode")
 
+    try:
+        embedding_provider = embedding_provider_dependency()
+        vector = embedding_provider.embed_documents([request.content.strip()])[0]
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Memory embedding provider is temporarily unavailable",
+        ) from exc
+
     memory = Memory(
         id=str(uuid4()),
         tenant_id=tenant_id,
@@ -101,7 +114,18 @@ def create_memory(
         valid_until=request.valid_until,
         attributes=request.metadata,
     )
-    session.add(memory)
+    session.add_all(
+        [
+            memory,
+            MemoryEmbedding(
+                memory_id=memory.id,
+                tenant_id=tenant_id,
+                model=embedding_provider.model,
+                dimensions=embedding_provider.dimensions,
+                embedding=vector,
+            ),
+        ]
+    )
     try:
         session.commit()
         session.refresh(memory)
@@ -117,45 +141,56 @@ def search_memories(
     tenant_id: str = Depends(authenticated_tenant),
     session: Session = Depends(get_db_session),
 ) -> MemorySearchResponse:
-    tokens = list(dict.fromkeys(re.findall(r"\w+", request.query.casefold())))[:12]
-    if not tokens:
-        return MemorySearchResponse(query=request.query, results=[])
-
-    escaped_tokens = [
-        token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        for token in tokens
-    ]
-    term_filters = [
-        func.lower(Memory.content).like(f"%{token}%", escape="\\")
-        for token in escaped_tokens
-    ]
-    score_expression = literal(0)
-    for term_filter in term_filters:
-        score_expression = score_expression + case((term_filter, 1), else_=0)
-
-    now = datetime.now(timezone.utc)
-    filters = [
-        *_scope_filters(request.scope, tenant_id),
-        Memory.status == "active",
-        or_(Memory.valid_from.is_(None), Memory.valid_from <= now),
-        or_(Memory.valid_until.is_(None), Memory.valid_until > now),
-        or_(*term_filters),
-    ]
-    if request.memory_types:
-        filters.append(Memory.memory_type.in_(request.memory_types))
-
-    statement = (
-        select(Memory, score_expression.label("score"))
-        .where(*filters)
-        .order_by(score_expression.desc(), Memory.created_at.desc())
-        .limit(request.limit)
+    candidate_limit = min(200, request.limit * 4)
+    lexical_hits = (
+        lexical_search(
+            session,
+            query=request.query,
+            scope=request.scope,
+            tenant_id=tenant_id,
+            memory_types=request.memory_types,
+            limit=candidate_limit,
+        )
+        if request.mode in {"lexical", "hybrid"}
+        else []
     )
-    rows = session.execute(statement).all()
+    semantic_hits = []
+    if request.mode in {"semantic", "hybrid"}:
+        try:
+            embedding_provider = embedding_provider_dependency()
+            query_vector = embedding_provider.embed_query(request.query)
+            semantic_hits = semantic_search(
+                session,
+                query_vector=query_vector,
+                model=embedding_provider.model,
+                scope=request.scope,
+                tenant_id=tenant_id,
+                memory_types=request.memory_types,
+                limit=candidate_limit,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Semantic search provider is temporarily unavailable",
+            ) from exc
+
+    if request.mode == "lexical":
+        hits = lexical_hits[: request.limit]
+    elif request.mode == "semantic":
+        hits = semantic_hits[: request.limit]
+    else:
+        hits = reciprocal_rank_fusion(
+            [lexical_hits, semantic_hits], limit=request.limit
+        )
     results = [
-        MemorySearchItem(**_to_response(memory).model_dump(), score=float(score))
-        for memory, score in rows
+        MemorySearchItem(**_to_response(hit.memory).model_dump(), score=hit.score)
+        for hit in hits
     ]
-    return MemorySearchResponse(query=request.query, results=results)
+    return MemorySearchResponse(
+        query=request.query,
+        retrieval_method=request.mode,
+        results=results,
+    )
 
 
 @router.get("/{memory_id}", response_model=MemoryResponse)

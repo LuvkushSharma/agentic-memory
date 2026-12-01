@@ -32,7 +32,7 @@ The service is designed to be consumed by independent applications, including a 
 
 ### Current status
 
-The FastAPI service, PostgreSQL/SQLite persistence, tenant API-key authentication, scoped memory API, episode ingestion, leased/retrying extraction worker, optional privacy-conscious Langfuse tracing, and synthetic extraction evals are available. Memory search currently uses lexical matching.
+The FastAPI service, PostgreSQL/SQLite persistence, tenant API-key authentication, scoped memory API, asynchronous extraction, semantic and hybrid search, optional privacy-conscious Langfuse tracing, and synthetic extraction/retrieval evals are available.
 
 ## Architecture
 
@@ -47,7 +47,7 @@ flowchart LR
     Retrieval -->|ranked memories| API
     API --> Client
     Extractor[Configured Gemini or OpenRouter extractor] -. extraction worker .-> Core
-    Embedder[Pluggable embedding model] -. planned .-> Retrieval
+    Embedder[Gemini embedding adapter] --> Retrieval
 ```
 
 The complete design, data lifecycle, API contract, and implementation decisions are in the [High-Level Design](docs/architecture.md).
@@ -83,10 +83,23 @@ cp -n .env.example .env
 
 Add your chosen provider's API key to `.env`. The checked-in example contains no credentials.
 
-Apply the database schema, then start the service:
+Apply the database schema:
 
 ```bash
 alembic upgrade head
+```
+
+If this database already contains memories created before semantic search was added, generate their vectors after upgrading:
+
+```bash
+python -m agentic_memory.admin backfill-embeddings
+```
+
+This sends existing memory text to the configured embedding provider. New API and worker-created memories are embedded automatically. The command processes bounded batches; after changing embedding models, run it to rebuild the full set before relying on semantic results.
+
+Start the service:
+
+```bash
 python -m uvicorn agentic_memory.main:app --reload
 ```
 
@@ -96,7 +109,7 @@ In a second terminal, with the same virtual environment active, start the extrac
 python -m agentic_memory.worker
 ```
 
-The API stores episodes and returns an operation ID immediately. The worker reads pending operations, asks the configured provider to extract memories, and stores the results. Keep both processes running while trying episode ingestion.
+The API stores episodes and returns an operation ID immediately. The worker reads pending operations, asks the configured LLM to extract memories, generates an embedding for each saved memory, and stores both together. Keep both processes running while trying episode ingestion.
 
 Every data API request requires a tenant API key. After applying migrations, create a local key:
 
@@ -131,14 +144,16 @@ curl -X POST http://127.0.0.1:8000/v1/memories \
   -d '{"scope":{"user_id":"user-123"},"memory_type":"semantic","content":"The user prefers Python for backend services."}'
 ```
 
-Search within that user's scope. The current lexical search matches words in the query against saved content; it does not yet understand synonyms or meaning.
+Search within that user's scope. Search mode can be `hybrid` (the default), `semantic`, or `lexical`. Semantic search compares embedding vectors so related wording can match; lexical search is useful for exact names and identifiers. Hybrid search combines both rankings.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/memories/search \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <your-api-key>' \
-  -d '{"scope":{"user_id":"user-123"},"query":"Python backend preferences"}'
+  -d '{"scope":{"user_id":"user-123"},"query":"Python backend preferences","mode":"hybrid"}'
 ```
+
+The service uses Gemini `gemini-embedding-001` by default, independently of the LLM selected for memory extraction. `GEMINI_API_KEY` is required to create memories and to use semantic or hybrid search. Saved memory text and search queries are sent to Google's embedding API; review its data-use terms before using private content. Lexical search does not call the embedding API, but new memories still receive vectors during creation. Search `score` is mode-specific: term overlap for lexical, cosine similarity for semantic, and reciprocal-rank fusion for hybrid.
 
 The local setup uses a tenant API key created by the admin CLI. The compose file binds the API to localhost; TLS termination, production secret management, backups, and public ingress controls must be configured for a real deployment.
 
@@ -161,14 +176,14 @@ FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while 
 | `GET` | `/ready` | Storage connectivity check | Available |
 | `POST` | `/v1/episodes` | Record an event and enqueue memory extraction | Available |
 | `POST` | `/v1/memories` | Create a scoped, typed memory | Available |
-| `POST` | `/v1/memories/search` | Search scoped memories with lexical matching | Available |
+| `POST` | `/v1/memories/search` | Hybrid by default; lexical or semantic mode is selectable | Available |
 | `GET` | `/v1/memories/{memory_id}` | Get a memory within its scope | Available |
 | `DELETE` | `/v1/memories/{memory_id}` | Delete a memory within its scope | Available |
 | `GET` | `/v1/operations/{id}` | Check asynchronous extraction status | Available |
 
 ## Configuration
 
-Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` selects `google` or `openrouter`, and `MEMORY_LLM_MODEL` selects that provider's model. Set the corresponding API key variable. Changing these values switches extraction providers without changing the API. Optional Langfuse tracing starts when both `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are configured. Traces record request method/status, opaque episode/operation IDs, model/provider, and memory counts/types; raw episode text and memory contents are not exported. Do not send private conversation data to an external model provider until you have reviewed its data-use terms. See [the HLD](docs/architecture.md) for the remaining deployment requirements.
+Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` and `MEMORY_LLM_MODEL` control extraction. `MEMORY_EMBEDDING_PROVIDER`, `MEMORY_EMBEDDING_MODEL`, and `MEMORY_EMBEDDING_DIMENSIONS` control vector creation; the current schema fixes dimensions at 768, and changing model requires re-embedding records. `GEMINI_API_KEY` is used for the current embedding adapter even when OpenRouter is selected for extraction. Optional Langfuse tracing starts when both Langfuse keys are configured. Raw episode text, memory contents, and search queries are not exported to Langfuse. Review Google's data-use terms before sending private memory content for embedding. See [the HLD](docs/architecture.md) for deployment requirements.
 
 ## Model evaluations
 
@@ -191,9 +206,17 @@ python -m pytest
 
 Tests use an isolated in-memory SQLite database and mocked model responses. They do not call Gemini or OpenRouter.
 
+The 12-case retrieval eval set checks semantic ranking against paraphrases and hard negatives. It measures hit rate at 3, mean reciprocal rank, and precision at 3:
+
+```bash
+python -m evals.run_memory_retrieval --confirm-model-calls
+```
+
+This sends only synthetic queries and memories to the configured Google embedding model. Reports are written under ignored `.local/evaluations/`.
+
 ## Containerized PostgreSQL deployment
 
-The Compose setup runs PostgreSQL, a one-shot migration, the API, and one worker in separate containers. It is a production-like deployment reference; add a managed secret store, TLS ingress, backups, and alerting before serving public traffic.
+The Compose setup runs pgvector/PostgreSQL, a one-shot migration, the API, and one worker in separate containers. It is a deployment reference; add a managed secret store, TLS ingress, backups, and alerting before serving public traffic.
 
 ```bash
 cp -n .env.example .env
@@ -217,8 +240,10 @@ The command prints the API key once. The API is bound to `127.0.0.1:8000`; the d
 - [x] Tenant API-key authentication and worker retry/lease recovery
 - [x] Optional Langfuse tracing without raw episode or memory content
 - [x] 26-case synthetic extraction eval set
+- [x] 12-case synthetic semantic-retrieval eval set
 - [ ] Provider-profile management and protected per-tenant credentials
-- [ ] Hybrid retrieval with embeddings and metadata filters
+- [x] Semantic embeddings and lexical/semantic hybrid memory retrieval
+- [ ] Tenant-specific embedding profiles and zero-downtime model migrations
 - [ ] Retention controls, rate limiting, backup/restore, and managed deployment
 
 ## License

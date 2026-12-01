@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from agentic_memory.models import Episode, Memory
+from agentic_memory.models import Episode, Memory, MemoryEmbedding
 
 
 def create_memory(
@@ -207,7 +207,7 @@ def test_search_ranks_by_matching_terms_and_isolates_scope(client: TestClient) -
 
     response = client.post(
         "/v1/memories/search",
-        json={"scope": {"user_id": "user-1"}, "query": "Python backend"},
+        json={"scope": {"user_id": "user-1"}, "query": "Python backend", "mode": "lexical"},
     )
 
     assert response.status_code == 200
@@ -271,6 +271,7 @@ def test_search_applies_type_lifecycle_and_validity_filters(
             "scope": {"user_id": "user-1"},
             "query": "Python",
             "memory_types": ["semantic"],
+            "mode": "lexical",
         },
     )
 
@@ -301,7 +302,7 @@ def test_search_returns_empty_for_punctuation_only_query(client: TestClient) -> 
     create_memory(client)
     response = client.post(
         "/v1/memories/search",
-        json={"scope": {"user_id": "user-1"}, "query": "!!! ???"},
+        json={"scope": {"user_id": "user-1"}, "query": "!!! ???", "mode": "lexical"},
     )
 
     assert response.status_code == 200
@@ -313,11 +314,113 @@ def test_search_treats_underscore_as_a_literal_character(client: TestClient) -> 
 
     response = client.post(
         "/v1/memories/search",
-        json={"scope": {"user_id": "user-1"}, "query": "ab_cd"},
+        json={"scope": {"user_id": "user-1"}, "query": "ab_cd", "mode": "lexical"},
     )
 
     assert response.status_code == 200
     assert response.json()["results"] == []
+
+
+def test_semantic_search_finds_synonymous_wording(client: TestClient) -> None:
+    preferred = create_memory(client, content="The user prefers concise responses.")
+    create_memory(client, content="The user likes dark mode on mobile.")
+
+    response = client.post(
+        "/v1/memories/search",
+        json={
+            "scope": {"user_id": "user-1"},
+            "query": "Does this person like brief answers?",
+            "mode": "semantic",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["retrieval_method"] == "semantic"
+    assert body["results"][0]["id"] == preferred["id"]
+
+
+def test_hybrid_search_combines_lexical_and_semantic_results(client: TestClient) -> None:
+    lexical_match = create_memory(client, content="Use Python for the backend.")
+    semantic_match = create_memory(client, content="The user likes concise responses.")
+
+    response = client.post(
+        "/v1/memories/search",
+        json={
+            "scope": {"user_id": "user-1"},
+            "query": "Python for short answers",
+            "mode": "hybrid",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["retrieval_method"] == "hybrid"
+    assert {row["id"] for row in body["results"]} == {
+        lexical_match["id"],
+        semantic_match["id"],
+    }
+
+
+def test_semantic_search_isolated_by_authenticated_tenant(
+    client: TestClient, db_session: Session
+) -> None:
+    own = create_memory(client, content="The user prefers concise responses.")
+    foreign = Memory(
+        id="other-tenant-semantic-memory",
+        tenant_id="different-tenant",
+        user_id="user-1",
+        memory_type="semantic",
+        content="The user prefers concise responses.",
+        attributes={},
+    )
+    db_session.add(foreign)
+    db_session.flush()
+    db_session.add(
+        MemoryEmbedding(
+            memory_id=foreign.id,
+            tenant_id=foreign.tenant_id,
+            model="test-embedding-model",
+            dimensions=768,
+            embedding=[1.0] + [0.0] * 767,
+        )
+    )
+    db_session.commit()
+
+    response = client.post(
+        "/v1/memories/search",
+        json={
+            "scope": {"user_id": "user-1"},
+            "query": "How does the user like their answers?",
+            "mode": "semantic",
+        },
+    )
+
+    assert response.status_code == 200
+    assert [row["id"] for row in response.json()["results"]] == [own["id"]]
+
+
+def test_direct_memory_write_returns_safe_error_if_embedding_service_fails(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, db_session: Session
+) -> None:
+    from agentic_memory.api.routes import memories as memory_routes
+
+    def fail_embedding() -> object:
+        raise RuntimeError("synthetic provider key must not leak")
+
+    monkeypatch.setattr(memory_routes, "embedding_provider_dependency", fail_embedding)
+    response = client.post(
+        "/v1/memories",
+        json={
+            "scope": {"user_id": "user-failure"},
+            "memory_type": "semantic",
+            "content": "Synthetic memory",
+        },
+    )
+
+    assert response.status_code == 503
+    assert "synthetic provider key" not in response.text
+    assert db_session.query(Memory).filter_by(user_id="user-failure").count() == 0
 
 
 def test_create_memory_normalizes_mixed_timezone_validity_periods(

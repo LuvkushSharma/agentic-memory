@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from agentic_memory.api.routes.health import router as health_router
 from agentic_memory.api.routes.episodes import router as episodes_router
 from agentic_memory.api.routes.memories import router as memories_router
+from agentic_memory.memory.embeddings import close_embedding_provider
 from agentic_memory.observability import flush_traces, observation, tracing_enabled
 
 @asynccontextmanager
@@ -12,6 +13,7 @@ async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
     try:
         yield
     finally:
+        close_embedding_provider()
         flush_traces()
 
 
