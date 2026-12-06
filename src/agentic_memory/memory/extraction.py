@@ -5,7 +5,7 @@ from typing import Literal, Protocol
 from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from agentic_memory.config import LLMSettings, get_llm_settings
+from agentic_memory.config import LLMSettings, get_gemini_thinking_level, get_llm_settings
 from agentic_memory.models import Episode
 from agentic_memory.observability import observation
 
@@ -69,7 +69,15 @@ class GoogleMemoryExtractor:
 
         self._client = genai.Client(
             api_key=settings.api_key,
-            http_options=types.HttpOptions(timeout=60_000),
+            http_options=types.HttpOptions(
+                timeout=60_000,
+                retry_options=types.HttpRetryOptions(
+                    attempts=2,
+                    initial_delay=1.0,
+                    max_delay=4.0,
+                    jitter=1.0,
+                ),
+            ),
         )
         self._types = types
         self._model = settings.model
@@ -114,7 +122,9 @@ class GoogleMemoryExtractor:
                     system_instruction=SYSTEM_INSTRUCTION,
                     response_mime_type="application/json",
                     response_json_schema=response_schema,
-                    temperature=0,
+                    thinking_config=self._types.ThinkingConfig(
+                        thinking_level=get_gemini_thinking_level()
+                    ),
                     max_output_tokens=1_500,
                 ),
             )

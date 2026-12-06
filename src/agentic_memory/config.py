@@ -9,6 +9,17 @@ from dotenv import load_dotenv
 load_dotenv(override=False)
 
 ProviderName = Literal["google", "openrouter"]
+GeminiThinkingLevel = Literal["low", "medium", "high"]
+
+
+def get_gemini_thinking_level() -> GeminiThinkingLevel:
+    """Use low reasoning for the extraction task unless explicitly overridden."""
+    value = os.getenv("MEMORY_GEMINI_THINKING_LEVEL", "low").strip().lower()
+    if value not in {"low", "medium", "high"}:
+        raise ValueError(
+            "MEMORY_GEMINI_THINKING_LEVEL must be 'low', 'medium', or 'high'"
+        )
+    return value  # type: ignore[return-value]
 
 
 @dataclass(frozen=True)

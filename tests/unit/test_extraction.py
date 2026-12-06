@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from agentic_memory.config import LLMSettings
+from agentic_memory.config import get_gemini_thinking_level
 from agentic_memory.memory import extraction
 from agentic_memory.memory.extraction import (
     ExtractionResult,
@@ -88,7 +89,50 @@ def test_google_adapter_uses_selected_model_and_validates_json(
 
     assert captured["model"] == "chosen-model"
     assert "I prefer Python." in str(captured["contents"])
+    config = captured["config"]
+    assert config.thinking_config.thinking_level.value == "LOW"
+    assert config.temperature is None
     assert result[0].memory_type == "semantic"
+
+
+@pytest.mark.parametrize("level", ["low", "medium", "high"])
+def test_gemini_thinking_level_can_be_configured(
+    monkeypatch: pytest.MonkeyPatch, level: str
+) -> None:
+    monkeypatch.setenv("MEMORY_GEMINI_THINKING_LEVEL", level)
+
+    assert get_gemini_thinking_level() == level
+
+
+def test_gemini_thinking_level_rejects_unsupported_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEMORY_GEMINI_THINKING_LEVEL", "minimal")
+
+    with pytest.raises(ValueError, match="low.*medium.*high"):
+        get_gemini_thinking_level()
+
+
+def test_google_client_uses_bounded_sdk_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from google import genai
+
+    captured: dict[str, object] = {}
+    fake_client = SimpleNamespace(models=SimpleNamespace(), close=lambda: None)
+
+    def fake_create_client(**kwargs: object) -> SimpleNamespace:
+        captured.update(kwargs)
+        return fake_client
+
+    monkeypatch.setattr(genai, "Client", fake_create_client)
+    extractor = GoogleMemoryExtractor(
+        LLMSettings(provider="google", model="chosen-model", api_key="fake-key")
+    )
+
+    http_options = captured["http_options"]
+    assert http_options.timeout == 60_000
+    assert http_options.retry_options.attempts == 2
+    assert http_options.retry_options.max_delay == 4.0
+    extractor.close()
 
 
 def test_google_adapter_rejects_empty_response(
