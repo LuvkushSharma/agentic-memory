@@ -5,8 +5,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from agentic_memory import worker
+from agentic_memory.config import LLMSettings
+from agentic_memory.memory import extraction
 from agentic_memory.memory.extraction import MemoryCandidate
-from agentic_memory.models import Episode, Memory, Operation
+from agentic_memory.models import Episode, Memory, Operation, TenantLLMProfile
 
 
 class StubExtractor:
@@ -250,3 +252,64 @@ def test_worker_returns_false_when_there_is_no_pending_work(
     monkeypatch.setattr(worker, "SessionFactory", database)
 
     assert worker.process_one_operation(StubExtractor(), StubEmbeddingProvider()) is False
+
+
+def test_worker_exports_queue_depth_without_tenant_labels(
+    database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_operation(database)
+    monkeypatch.setattr(worker, "SessionFactory", database)
+
+    worker.refresh_queue_metrics()
+
+    from prometheus_client import generate_latest
+
+    metrics = generate_latest().decode()
+    assert 'agentic_memory_worker_queue_depth{status="pending"} 1.0' in metrics
+    assert 'agentic_memory_worker_queue_depth{status="running"} 0.0' in metrics
+    assert "tenant_id" not in metrics
+
+
+def test_worker_selects_extractor_from_episode_tenant_profile(
+    database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    operation_id = seed_operation(database)
+    monkeypatch.setattr(worker, "SessionFactory", database)
+    with database.begin() as session:
+        session.add(
+            TenantLLMProfile(
+                tenant_id="local",
+                provider="google",
+                model="tenant-model",
+                credential_env_name="TENANT_GEMINI_LOCAL",
+            )
+        )
+
+    expected_settings = LLMSettings(
+        provider="google", model="tenant-model", api_key="secret-from-env"
+    )
+    resolved: list[tuple[str, str]] = []
+
+    def resolve_settings(session: Session, tenant_id: str) -> LLMSettings:
+        resolved.append((tenant_id, session.get(TenantLLMProfile, tenant_id).model))
+        return expected_settings
+
+    selected = StubExtractor(
+        [MemoryCandidate(memory_type="semantic", content="Tenant model used", confidence=1)]
+    )
+    created_settings: list[LLMSettings] = []
+
+    def create_extractor(settings: LLMSettings) -> StubExtractor:
+        created_settings.append(settings)
+        return selected
+
+    monkeypatch.setattr(worker, "get_tenant_llm_settings", resolve_settings)
+    monkeypatch.setattr(extraction, "create_memory_extractor", create_extractor)
+
+    assert worker.process_one_operation(None, StubEmbeddingProvider()) is True
+    assert resolved == [("local", "tenant-model")]
+    assert created_settings == [expected_settings]
+    assert selected.episodes[0].id == "episode-worker"
+    with database() as session:
+        operation = session.get(Operation, operation_id)
+    assert operation is not None and operation.status == "succeeded"

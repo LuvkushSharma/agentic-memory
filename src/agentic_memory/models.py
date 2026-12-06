@@ -45,11 +45,26 @@ class APIKey(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class TenantLLMProfile(Base):
+    """Tenant extraction choice; credential material remains in process secrets."""
+
+    __tablename__ = "tenant_llm_profiles"
+
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    credential_env_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
 class Episode(Base):
     """An immutable source interaction or event."""
 
     __tablename__ = "episodes"
     __table_args__ = (
+        Index("uq_episodes_tenant_idempotency", "tenant_id", "idempotency_key", unique=True),
         Index("ix_episodes_tenant_user_created", "tenant_id", "user_id", "created_at"),
     )
 
@@ -62,6 +77,8 @@ class Episode(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    request_hash: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -144,7 +161,7 @@ class Operation(Base):
     __tablename__ = "operations"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'running', 'succeeded', 'failed')",
+            "status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled')",
             name="ck_operations_status",
         ),
         Index("ix_operations_tenant_status_created", "tenant_id", "status", "created_at"),

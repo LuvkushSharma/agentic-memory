@@ -31,16 +31,21 @@ class EpisodeResponse(BaseModel):
 class EpisodeIngestResponse(BaseModel):
     episode_id: str
     operation_id: str
-    status: Literal["pending"]
+    status: Literal["pending", "running", "succeeded", "failed", "cancelled"]
 
 
 class OperationResponse(BaseModel):
     id: str
     episode_id: str
-    status: Literal["pending", "running", "succeeded", "failed"]
+    status: Literal["pending", "running", "succeeded", "failed", "cancelled"]
     created_at: datetime
     finished_at: datetime | None
     error_summary: str | None
     attempt_count: int
     max_attempts: int
     next_attempt_at: datetime | None
+
+
+class OperationListResponse(BaseModel):
+    items: list[OperationResponse]
+    next_cursor: str | None

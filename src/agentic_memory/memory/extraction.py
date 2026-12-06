@@ -215,8 +215,8 @@ class OpenRouterMemoryExtractor:
         self._client.close()
 
 
-def create_memory_extractor() -> MemoryExtractor:
-    settings = get_llm_settings()
+def create_memory_extractor(settings: LLMSettings | None = None) -> MemoryExtractor:
+    settings = settings or get_llm_settings()
     if settings.provider == "google":
         return GoogleMemoryExtractor(settings)
     return OpenRouterMemoryExtractor(settings)

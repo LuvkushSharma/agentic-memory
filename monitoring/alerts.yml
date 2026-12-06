@@ -1,0 +1,55 @@
+groups:
+  - name: agentic-memory-api
+    rules:
+      - alert: AgenticMemoryApiUnavailable
+        expr: up{job="agentic-memory-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agentic Memory API metrics target is unavailable
+          description: Prometheus has been unable to scrape the API for two minutes.
+
+      - alert: AgenticMemoryWorkerUnavailable
+        expr: up{job="agentic-memory-worker"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Agentic Memory extraction worker is unavailable
+          description: Prometheus has been unable to scrape the worker for two minutes.
+
+      - alert: AgenticMemoryFailedOperationsQueued
+        expr: agentic_memory_worker_failed_operations > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Failed extraction operations need investigation
+          description: One or more extraction operations are in the failed state.
+
+      - alert: AgenticMemoryHighServerErrorRate
+        expr: |
+          sum(rate(agentic_memory_http_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(agentic_memory_http_requests_total[5m])), 0.001)
+          > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agentic Memory API server error rate is above 5%
+          description: More than 5% of completed HTTP requests returned server errors over five minutes.
+
+      - alert: AgenticMemoryHighRequestLatency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(agentic_memory_http_request_duration_seconds_bucket[5m]))
+          ) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agentic Memory API p95 latency exceeds one second
+          description: The API p95 response time has exceeded one second for ten minutes.

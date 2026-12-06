@@ -4,12 +4,27 @@ import os
 from dataclasses import dataclass
 from typing import Literal
 
+from sqlalchemy.orm import Session
+
+from agentic_memory.models import TenantLLMProfile
 from dotenv import load_dotenv
 
 load_dotenv(override=False)
 
 ProviderName = Literal["google", "openrouter"]
 GeminiThinkingLevel = Literal["low", "medium", "high"]
+
+
+def get_episode_retention_days() -> int:
+    """Return configured default TTL in days; zero means retain until manual deletion."""
+    value = os.getenv("MEMORY_EPISODE_RETENTION_DAYS", "0").strip()
+    try:
+        days = int(value)
+    except ValueError as exc:
+        raise ValueError("MEMORY_EPISODE_RETENTION_DAYS must be a non-negative integer") from exc
+    if days < 0:
+        raise ValueError("MEMORY_EPISODE_RETENTION_DAYS must be a non-negative integer")
+    return days
 
 
 def get_gemini_thinking_level() -> GeminiThinkingLevel:
@@ -76,3 +91,35 @@ def get_llm_settings() -> LLMSettings:
         raise ValueError(f"{key_name} is required when MEMORY_LLM_PROVIDER={provider}")
 
     return LLMSettings(provider=provider, model=model, api_key=api_key)
+
+
+def get_tenant_llm_settings(session: Session, tenant_id: str) -> LLMSettings:
+    """Resolve a tenant profile while keeping its credential outside the DB.
+
+    The database holds only the name of an environment variable provisioned by
+    the operator. A later deployment can replace this resolver with a managed
+    secret manager without changing the worker or stored profile contract.
+    """
+    profile = session.get(TenantLLMProfile, tenant_id)
+    if profile is None:
+        return get_llm_settings()
+
+    if profile.provider not in ("google", "openrouter"):
+        raise ValueError("Tenant extraction profile has an unsupported provider")
+    expected_prefix = (
+        "TENANT_GEMINI_" if profile.provider == "google" else "TENANT_OPENROUTER_"
+    )
+    if not profile.credential_env_name.startswith(expected_prefix):
+        raise ValueError("Tenant credential reference must use its provider namespace")
+    api_key = os.getenv(profile.credential_env_name, "").strip()
+    if not api_key:
+        raise ValueError(
+            f"Configured tenant credential {profile.credential_env_name} is missing"
+        )
+    if not profile.model.strip():
+        raise ValueError("Tenant extraction profile must name a model")
+    return LLMSettings(
+        provider=profile.provider,
+        model=profile.model,
+        api_key=api_key,
+    )

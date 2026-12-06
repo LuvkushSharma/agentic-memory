@@ -6,14 +6,21 @@ import time
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
+from agentic_memory.config import get_tenant_llm_settings
 from agentic_memory.database import SessionFactory
-from agentic_memory.memory.extraction import MemoryExtractor, create_memory_extractor
+from agentic_memory.memory.extraction import MemoryExtractor
 from agentic_memory.memory.embeddings import EmbeddingProvider, close_embedding_provider, get_embedding_provider
-from agentic_memory.models import Episode, Memory, MemoryEmbedding, Operation
+from agentic_memory.models import Episode, Memory, MemoryEmbedding, Operation, TenantLLMProfile
 from agentic_memory.observability import flush_traces, observation
+from agentic_memory.metrics import (
+    WORKER_OPERATIONS,
+    WORKER_OPERATION_DURATION,
+    WORKER_FAILED_OPERATIONS,
+    WORKER_QUEUE_DEPTH,
+)
 
 logger = logging.getLogger("agentic_memory.worker")
 POLL_INTERVAL_SECONDS = 1
@@ -180,18 +187,58 @@ def _process_operation(
         operation.lease_expires_at = None
 
 
+def refresh_queue_metrics() -> None:
+    """Refresh low-cardinality queue gauges; never attach tenant identifiers."""
+    for status in ("pending", "running"):
+        WORKER_QUEUE_DEPTH.labels(status=status).set(0)
+    WORKER_FAILED_OPERATIONS.set(0)
+    try:
+        with SessionFactory() as session:
+            rows = session.execute(
+                select(Operation.status, func.count())
+                .group_by(Operation.status)
+            ).all()
+        for status, count in rows:
+            if status in {"pending", "running"}:
+                WORKER_QUEUE_DEPTH.labels(status=status).set(count)
+            elif status == "failed":
+                WORKER_FAILED_OPERATIONS.set(count)
+    except Exception as exc:
+        logger.warning("Unable to refresh worker queue metrics (%s)", type(exc).__name__)
+
+
 def process_one_operation(
-    extractor: MemoryExtractor, embedding_provider: EmbeddingProvider
+    extractor: MemoryExtractor | None, embedding_provider: EmbeddingProvider
 ) -> bool:
     operation_id = _claim_next_operation()
     if operation_id is None:
+        refresh_queue_metrics()
         return False
+    started = time.perf_counter()
+    outcome = "failed"
+    selected_extractor = extractor
+    owns_extractor = False
     try:
+        with SessionFactory() as session:
+            operation = session.get(Operation, operation_id)
+            episode = session.get(Episode, operation.episode_id) if operation else None
+            if operation is None or episode is None:
+                raise ValueError("The extraction operation or source episode is missing")
+            tenant_id = episode.tenant_id
+            profile_exists = session.get(TenantLLMProfile, tenant_id) is not None
+            if profile_exists or selected_extractor is None:
+                from agentic_memory.memory.extraction import create_memory_extractor
+
+                settings = get_tenant_llm_settings(session, tenant_id)
+                selected_extractor = create_memory_extractor(settings)
+                owns_extractor = True
+        assert selected_extractor is not None
         with observation(
             "memory.worker.operation",
             input_metadata={"operation_id": operation_id},
         ) as span:
-            _process_operation(operation_id, extractor, embedding_provider)
+            _process_operation(operation_id, selected_extractor, embedding_provider)
+            outcome = "succeeded"
             if span is not None:
                 span.update(output={"status": "succeeded"})
     except Exception as exc:
@@ -205,6 +252,7 @@ def process_one_operation(
             operation = session.get(Operation, operation_id)
             if operation is not None and operation.status == "running":
                 can_retry = _is_retryable(exc) and operation.attempt_count < operation.max_attempts
+                outcome = "retrying" if can_retry else "failed"
                 operation.status = "pending" if can_retry else "failed"
                 operation.finished_at = None if can_retry else now
                 operation.lease_expires_at = None
@@ -218,20 +266,27 @@ def process_one_operation(
                     operation.error_summary = (
                         "Extraction failed after retries. Check the configured provider, model, and API key."
                     )
+    finally:
+        WORKER_OPERATIONS.labels(outcome=outcome).inc()
+        WORKER_OPERATION_DURATION.observe(time.perf_counter() - started)
+        refresh_queue_metrics()
+        if owns_extractor and selected_extractor is not None:
+            selected_extractor.close()
     return True
 
 
 def run_worker() -> None:
     logging.basicConfig(level=logging.INFO)
-    extractor = create_memory_extractor()
+    from prometheus_client import start_http_server
+
+    start_http_server(8001, addr="0.0.0.0")
     embedding_provider = get_embedding_provider()
     logger.info("Memory extraction worker started")
     try:
         while True:
-            if not process_one_operation(extractor, embedding_provider):
+            if not process_one_operation(None, embedding_provider):
                 time.sleep(POLL_INTERVAL_SECONDS)
     finally:
-        extractor.close()
         close_embedding_provider()
         flush_traces()
 

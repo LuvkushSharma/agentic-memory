@@ -175,15 +175,43 @@ FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while 
 | `GET` | `/health` | Liveness check | Available |
 | `GET` | `/ready` | Storage connectivity check | Available |
 | `POST` | `/v1/episodes` | Record an event and enqueue memory extraction | Available |
+| `DELETE` | `/v1/episodes/{episode_id}` | Delete an episode and its linked derived data within scope | Available |
 | `POST` | `/v1/memories` | Create a scoped, typed memory | Available |
 | `POST` | `/v1/memories/search` | Hybrid by default; lexical or semantic mode is selectable | Available |
 | `GET` | `/v1/memories/{memory_id}` | Get a memory within its scope | Available |
 | `DELETE` | `/v1/memories/{memory_id}` | Delete a memory within its scope | Available |
 | `GET` | `/v1/operations/{id}` | Check asynchronous extraction status | Available |
+| `GET` | `/v1/operations` | List extraction operations with tenant-scoped cursor pagination | Available |
+| `DELETE` | `/v1/operations/{id}` | Cancel an operation that is still pending | Available |
+
+## Metrics dashboard
+
+The API exposes Prometheus-formatted service metrics at `GET /metrics`; the worker exposes its own internal scrape endpoint on port `8001`. Prometheus collects those measurements; Grafana displays them as charts and evaluates alert rules. They solve different jobs: `/metrics` is a machine-readable monitoring endpoint, while Grafana is the human-facing dashboard. The bundled local dashboard shows API request volume, HTTP status rates, p50/p95 latency and readiness, plus pending/running extraction queue depth, failed operation count, worker outcomes, extraction duration, and the number of firing alerts. Metric labels use route templates and never include tenant or user identifiers.
+
+To start the local stack, add a long random `GRAFANA_ADMIN_PASSWORD` to `.env`, then run `docker compose up --build`. Open [Grafana](http://127.0.0.1:3000) and sign in with the configured admin user/password. Prometheus is available at [127.0.0.1:9090](http://127.0.0.1:9090). Both ports are bound to localhost. The dashboard and alert rules are provisioned from `monitoring/`; they are a local starting point, not a configured notification destination. `/metrics` itself is not application-authenticated, so keep it behind a trusted network or protect it at the ingress before exposing the API publicly. See [metrics and alert design](docs/architecture.md#metrics-and-alerts).
 
 ## Configuration
 
 Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` and `MEMORY_LLM_MODEL` control extraction. `MEMORY_EMBEDDING_PROVIDER`, `MEMORY_EMBEDDING_MODEL`, and `MEMORY_EMBEDDING_DIMENSIONS` control vector creation; the current schema fixes dimensions at 768, and changing model requires re-embedding records. `GEMINI_API_KEY` is used for the current embedding adapter even when OpenRouter is selected for extraction. Optional Langfuse tracing starts when both Langfuse keys are configured. Raw episode text, memory contents, and search queries are not exported to Langfuse. Review Google's data-use terms before sending private memory content for embedding. See [the HLD](docs/architecture.md) for deployment requirements.
+
+Episode submissions may include an `Idempotency-Key` header to safely retry one event; reusing a key for different content returns `409`. `MEMORY_EPISODE_RETENTION_DAYS=0` keeps episodes until manual deletion; a positive value sets the default expiry for submissions that do not specify `expires_at`. Schedule `python -m agentic_memory.admin purge-expired-episodes` to permanently remove expired episodes and their derived memories. The API applies a per-process limit of `MEMORY_RATE_LIMIT_PER_MINUTE` requests per minute (default 120) to data routes. This is only a local/single-process guard; use shared gateway limits for multiple replicas.
+
+Operations can be listed with `GET /v1/operations?limit=50` and the returned `next_cursor`. A pending operation can be cancelled with `DELETE /v1/operations/{id}`. Cancellation cannot interrupt an extraction that the worker has already started; those requests return `409`.
+
+For tenant-specific extraction models, an operator can provision a profile after applying migrations:
+
+```bash
+# Put this value in the worker's secret environment (for local Compose, .env).
+TENANT_GEMINI_ACME=replace-with-the-tenant-key
+
+python -m agentic_memory.admin set-llm-profile \
+  --tenant-id acme \
+  --provider google \
+  --model gemini-3.5-flash-lite \
+  --credential-env-name TENANT_GEMINI_ACME
+```
+
+The database stores the provider, model, and environment-variable name, never the key itself. The worker resolves the profile using the tenant ID from the authenticated API key. OpenRouter secret references must start with `TENANT_OPENROUTER_`. Remove a profile with `delete-llm-profile`; episodes without a profile use the service-wide environment configuration. The environment-reference resolver is intended for a single deployment whose operator provisions worker secrets. Production deployments should replace it with their managed secret manager before allowing customers to administer credentials.
 
 ## Model evaluations
 
@@ -241,10 +269,14 @@ The command prints the API key once. The API is bound to `127.0.0.1:8000`; the d
 - [x] Optional Langfuse tracing without raw episode or memory content
 - [x] 26-case synthetic extraction eval set
 - [x] 12-case synthetic semantic-retrieval eval set
-- [ ] Provider-profile management and protected per-tenant credentials
+- [x] Operator-managed tenant provider/model profiles with external secret references
+- [ ] Managed secret-manager integration and customer self-service profile controls
 - [x] Semantic embeddings and lexical/semantic hybrid memory retrieval
 - [ ] Tenant-specific embedding profiles and zero-downtime model migrations
-- [ ] Retention controls, rate limiting, backup/restore, and managed deployment
+- [x] Episode retention/deletion, idempotency, and local per-process rate limiting
+- [x] Cursor-paginated operation listing and pending-operation cancellation
+- [x] Prometheus metrics, Grafana dashboard, and baseline alert rules
+- [ ] Shared rate limiting, backup/restore, managed secrets, TLS ingress, alert delivery, and production deployment validation
 
 ## License
 

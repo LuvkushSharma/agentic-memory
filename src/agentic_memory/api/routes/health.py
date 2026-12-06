@@ -4,6 +4,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from agentic_memory.database import get_db_session
+from agentic_memory.metrics import API_READY
 
 router = APIRouter()
 
@@ -22,5 +23,7 @@ def readiness_check(
     try:
         session.execute(text("SELECT 1"))
     except SQLAlchemyError as exc:
+        API_READY.set(0)
         raise HTTPException(status_code=503, detail="Storage is unavailable") from exc
+    API_READY.set(1)
     return {"status": "ready"}

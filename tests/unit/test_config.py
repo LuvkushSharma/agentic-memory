@@ -1,6 +1,7 @@
 import pytest
 
-from agentic_memory.config import get_llm_settings
+from agentic_memory.config import get_llm_settings, get_tenant_llm_settings
+from agentic_memory.models import TenantLLMProfile
 
 
 @pytest.mark.parametrize(
@@ -65,3 +66,45 @@ def test_invalid_or_incomplete_provider_settings_fail_safely(
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     with pytest.raises(ValueError, match=message):
         get_llm_settings()
+
+
+def test_tenant_profile_reads_secret_by_reference_without_storing_it(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TENANT_GEMINI_CUSTOMER_A", "tenant-secret")
+    db_session.add(
+        TenantLLMProfile(
+            tenant_id="customer-a",
+            provider="google",
+            model="gemini-3.5-flash-lite",
+            credential_env_name="TENANT_GEMINI_CUSTOMER_A",
+        )
+    )
+    db_session.flush()
+
+    settings = get_tenant_llm_settings(db_session, "customer-a")
+
+    assert settings.provider == "google"
+    assert settings.model == "gemini-3.5-flash-lite"
+    assert settings.api_key == "tenant-secret"
+    stored = db_session.get(TenantLLMProfile, "customer-a")
+    assert stored is not None
+    assert "tenant-secret" not in repr(stored)
+
+
+def test_tenant_profile_rejects_missing_or_wrong_namespace_secret(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_session.add(
+        TenantLLMProfile(
+            tenant_id="customer-b",
+            provider="google",
+            model="gemini-model",
+            credential_env_name="TENANT_OPENROUTER_CUSTOMER_B",
+        )
+    )
+    db_session.flush()
+    monkeypatch.delenv("TENANT_OPENROUTER_CUSTOMER_B", raising=False)
+
+    with pytest.raises(ValueError, match="provider namespace"):
+        get_tenant_llm_settings(db_session, "customer-b")
