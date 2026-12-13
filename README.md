@@ -32,35 +32,90 @@ The service is designed to be consumed by independent applications, including a 
 
 ### Current status
 
-The FastAPI service, PostgreSQL/SQLite persistence, tenant API-key authentication, scoped memory API, asynchronous extraction, semantic and hybrid search, optional privacy-conscious Langfuse tracing, and synthetic extraction/retrieval evals are available.
+The service has a FastAPI API, a background extraction worker, tenant-scoped storage, and lexical, semantic, and hybrid retrieval. It uses SQLite for local learning and PostgreSQL with pgvector for a hosted database. Metrics and a local Grafana dashboard are included. The hosted free-tier setup is still being evaluated; the current separate API/worker design does not fit every free host.
 
 ## Architecture
 
 ```mermaid
-flowchart LR
-    Client[Agent or application] -->|REST / JSON| API[FastAPI service]
-    API --> Core[Memory domain]
-    Core --> Episodes[(Episodes)]
-    Core --> Memories[(Typed memories)]
-    Episodes -->|source and provenance| Memories
-    Core --> Retrieval[Scoped retrieval]
-    Retrieval -->|ranked memories| API
-    API --> Client
-    Extractor[Configured Gemini or OpenRouter extractor] -. extraction worker .-> Core
-    Embedder[Gemini embedding adapter] --> Retrieval
+flowchart TB
+    App[Agent or application] -->|1. Send an event| API[FastAPI API]
+    API -->|2. Save event and work ticket| DB[(One database<br/>Episodes · Operations · Memories · Vectors)]
+    DB -->|3. Worker claims pending ticket| Worker[Background worker]
+    Worker -->|4. Event text| LLM[Extraction model\nGemini or OpenRouter]
+    LLM -->|5. Typed memory candidates| Worker
+    Worker -->|6. Candidate text| Embed[Embedding model\nGemini Embedding]
+    Embed -->|7. 768-number vectors| Worker
+    Worker -->|8. Save memories, source links, vectors| DB
+    App -->|9. Ask for relevant memories| API
+    API -->|10. Search and return ranked results| App
+
+    classDef person fill:#e8f1ff,stroke:#3266a8,color:#12243a
+    classDef service fill:#e9f7ef,stroke:#34855a,color:#183b27
+    classDef model fill:#fff2d9,stroke:#b17b17,color:#4a3510
+    classDef storage fill:#f1eaff,stroke:#7857a6,color:#2b1d40
+    class App person
+    class API,Worker service
+    class LLM,Embed model
+    class DB storage
 ```
 
+**How to read this:** the API quickly saves the original event and a “please process this” ticket. The worker does the slower model work in the background. The vector is stored beside the memory in the same database. When an agent searches later, it gets relevant memories back through the API.
+
 The complete design, data lifecycle, API contract, and implementation decisions are in the [High-Level Design](docs/architecture.md).
+
+### Saving and finding a memory
+
+```mermaid
+flowchart LR
+    subgraph Save[Save an event]
+        E[Conversation or event] --> API1[Memory API]
+        API1 --> Q[(Episode plus pending operation)]
+        Q --> W[Worker]
+        W --> LLM[Extraction LLM]
+        LLM --> M[Useful memory text]
+        M --> EM[Embedding model]
+        EM --> V[Vector: a list of 768 numbers]
+        M --> STORE[(PostgreSQL<br/>Memory row plus vector row)]
+        V --> STORE
+    end
+    subgraph Find[Find a memory later]
+        ASK[New question] --> API2[Search API]
+        API2 -->|question text| EM2[Embedding model]
+        EM2 -->|question vector| COS[Cosine similarity]
+        STORE -->|saved vectors| COS
+        API2 -->|exact words| KEY[Keyword search]
+        COS --> MERGE[Combine rankings]
+        KEY --> MERGE
+        MERGE --> HIT[Ranked memories with source]
+    end
+    classDef input fill:#e8f1ff,stroke:#3266a8,color:#12243a
+    classDef process fill:#e9f7ef,stroke:#34855a,color:#183b27
+    classDef model fill:#fff2d9,stroke:#b17b17,color:#4a3510
+    classDef data fill:#f1eaff,stroke:#7857a6,color:#2b1d40
+    class E,ASK,HIT input
+    class API1,API2,W,COS,KEY,MERGE process
+    class LLM,EM,EM2 model
+    class Q,M,V,STORE data
+```
 
 ## Memory model
 
 | Type | Purpose | Example |
 | --- | --- | --- |
-| **Episodic** | A specific event, decision, attempt, or outcome with its time and source | “The CSV import failed because the date column was malformed.” |
-| **Semantic** | A reusable fact, relationship, or preference | “The user prefers Python.” |
-| **Procedural** | A reusable method for completing a task | “Validate the date format before importing the CSV.” |
+| **Episodic** | A compact memory of a particular event or outcome, with a time and source | “The CSV import failed because the date column was malformed.” |
+| **Semantic** | Reusable facts and preferences about a person, agent, or world | “The user prefers Python.” |
+| **Procedural** | A reusable method or learned way to do something | “Validate the date format before importing the CSV.” |
 
-Working context for the current task remains with the agent runtime. These categories describe memory purpose; they do not require separate databases.
+These are the service's three long-term memory types. “Fact-based” and “preference” describe examples of **semantic** memories; they are not separate types in our code. An **episode** is the original source event, while an **episodic memory** is a shorter useful takeaway extracted from it. The agent that calls this service keeps its current conversation and task context; this service does not implement that short-term working memory. The three types share the same database and API.
+
+## Is this a vector database?
+
+There is no separate Pinecone, Qdrant, or Weaviate service. We store normal episode and memory rows in a database, and each memory has a related vector row in `memory_embeddings`.
+
+- **Locally:** SQLite stores each vector as JSON, and Python calculates cosine similarity over the matching rows. This is simple and good for a small development dataset.
+- **With PostgreSQL:** the `pgvector` extension stores vectors as a 768-dimensional column and provides cosine search and an HNSW index. So PostgreSQL is our database, with vector-search capability added by pgvector.
+
+The embedding model converts each saved memory into 768 numbers. Search converts the question into another 768-number vector. Cosine similarity compares the direction of those two vectors: closer directions usually mean more related text. Semantic search uses that comparison; hybrid search combines it with keyword matches.
 
 ## Quick start
 
@@ -190,6 +245,14 @@ The API exposes Prometheus-formatted service metrics at `GET /metrics`; the work
 
 To start the local stack, add a long random `GRAFANA_ADMIN_PASSWORD` to `.env`, then run `docker compose up --build`. Open [Grafana](http://127.0.0.1:3000) and sign in with the configured admin user/password. Prometheus is available at [127.0.0.1:9090](http://127.0.0.1:9090). Both ports are bound to localhost. The dashboard and alert rules are provisioned from `monitoring/`; they are a local starting point, not a configured notification destination. `/metrics` itself is not application-authenticated, so keep it behind a trusted network or protect it at the ingress before exposing the API publicly. See [metrics and alert design](docs/architecture.md#metrics-and-alerts).
 
+## Free hosted demo
+
+The deployment goal is a small learning/demo service on Render or a similar host. EC2 and Kubernetes are out of scope.
+
+As of December 2026, Render's free web services sleep after 15 idle minutes and their local filesystem is temporary, so SQLite files would not be durable there. Render's free Postgres expires after 30 days and does not include backups. Render's free instances do not include every service type, including the continuously running background-worker type used by this design. See [Render's current free-tier limits](https://render.com/docs/free) and [background-worker model](https://render.com/docs/background-workers).
+
+One candidate is a Render free web service with an external PostgreSQL database that supports pgvector. Neon currently offers a free Postgres plan and documents pgvector support ([plan details](https://neon.com/pricing), [pgvector setup](https://neon.com/docs/extensions/pgvector)). The current service has a separate worker, so it does not fit entirely on Render's free tier as-is. For a free demo we may add an optional single-process mode that runs the worker alongside the web app; that means extraction pauses while the free web service sleeps. We have not deployed or selected a host yet. Keep API and worker separate during local development so we can learn and validate the real service design first.
+
 ## Configuration
 
 Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` and `MEMORY_LLM_MODEL` control extraction. `MEMORY_EMBEDDING_PROVIDER`, `MEMORY_EMBEDDING_MODEL`, and `MEMORY_EMBEDDING_DIMENSIONS` control vector creation; the current schema fixes dimensions at 768, and changing model requires re-embedding records. `GEMINI_API_KEY` is used for the current embedding adapter even when OpenRouter is selected for extraction. Optional Langfuse tracing starts when both Langfuse keys are configured. Raw episode text, memory contents, and search queries are not exported to Langfuse. Review Google's data-use terms before sending private memory content for embedding. See [the HLD](docs/architecture.md) for deployment requirements.
@@ -234,6 +297,14 @@ python -m pytest
 
 Tests use an isolated in-memory SQLite database and mocked model responses. They do not call Gemini or OpenRouter.
 
+To check the whole internal flow without internet or model calls, run the end-to-end test:
+
+```bash
+PYTHONPATH=. python -m pytest -q tests/integration/test_episode_worker_semantic_search.py
+```
+
+It sends a synthetic episode through the API, runs the worker logic with a fake extractor and embedding model, confirms the memory and its vector were stored with the source link, then searches it with semantic mode. It is repeatable without changing your local database or calling an external provider. The separate opt-in model evaluations below test actual extraction/retrieval model behavior.
+
 The 12-case retrieval eval set checks semantic ranking against paraphrases and hard negatives. It measures hit rate at 3, mean reciprocal rank, and precision at 3:
 
 ```bash
@@ -242,9 +313,9 @@ python -m evals.run_memory_retrieval --confirm-model-calls
 
 This sends only synthetic queries and memories to the configured Google embedding model. Reports are written under ignored `.local/evaluations/`.
 
-## Containerized PostgreSQL deployment
+## Local PostgreSQL and pgvector reference
 
-The Compose setup runs pgvector/PostgreSQL, a one-shot migration, the API, and one worker in separate containers. It is a deployment reference; add a managed secret store, TLS ingress, backups, and alerting before serving public traffic.
+The optional Compose setup runs pgvector/PostgreSQL, a one-shot migration, the API, and one worker in separate containers. It is useful for exercising the PostgreSQL path locally. It is not our free-hosting plan; the target is a small Render or similar demo, with no EC2 or Kubernetes deployment.
 
 ```bash
 cp -n .env.example .env

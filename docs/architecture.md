@@ -35,7 +35,7 @@ The design keeps source events and reusable memories distinct. This allows the s
 | ORM and migrations | SQLAlchemy 2.x and Alembic | Relational mapping and explicit schema migrations keep database changes reviewable. |
 | Durable types | `episodic`, `semantic`, `procedural` | Covers events, reusable facts/preferences, and reusable methods. Working context stays in the agent runtime. |
 | Source records | Store episodes separately from derived memories and link them by ID | Preserves event context and provenance without treating every transcript turn as a durable fact. |
-| Retrieval | Scope filters first, then hybrid lexical/vector ranking and recency | Exact terms, meaning, time, and caller scope solve different retrieval problems. The first implementation may ship lexical retrieval before embeddings are configured. |
+| Retrieval | Apply tenant, scope, lifecycle, and validity-time filters; rank by lexical terms and/or vector cosine similarity; combine hybrid results with reciprocal-rank fusion | Exact wording and related meaning are different signals. Applying access and validity filters before returning results protects scope and hides expired/superseded memories. |
 | Extraction | Provider-neutral `MemoryExtractor` interface | Model choice can change without changing the API or stored memory contract. |
 | Embeddings | Provider-neutral `EmbeddingProvider` interface; Google Gemini `gemini-embedding-001` is the first adapter; use 768 dimensions and record model/dimensions for every vector | 768 dimensions fit pgvector's HNSW indexing limit; fixed dimensions avoid comparing incompatible vector sizes. A model change requires a full re-embedding operation. |
 | Async work | PostgreSQL-backed job/outbox table and a separate worker; no Kafka in v1 | Extraction can be slow, while a durable database job avoids an extra broker and can be scaled independently from the API. |
@@ -70,7 +70,7 @@ Preferences are semantic memories, not a separate required store. Working memory
 
 **Memory** — a reusable item. Contains a stable ID, tenant and caller scope, type, content, source episode ID (when known), optional superseding memory ID, confidence/provenance, valid-time interval when applicable, metadata, lifecycle status, and creation/update timestamps.
 
-**Operation** — status for asynchronous extraction work: pending, running, succeeded, or failed, with attempt counts, retry timing, lease expiry, timestamps, and a safe error summary.
+**Operation** — status for asynchronous extraction work: pending, running, succeeded, failed, or cancelled, with attempt counts, retry timing, lease expiry, timestamps, and a safe error summary.
 
 Updates should preserve history. A new fact that changes a prior fact supersedes it with a validity boundary; explicit deletion removes the selected memory and follows the configured source-retention policy. We do not store hidden chain-of-thought as memory.
 
@@ -117,7 +117,7 @@ The local SQLite adapter is used for the initial persistence milestone. PostgreS
 5. A separately run worker claims the operation, sends the episode content to the configured provider/model, extracts typed memory candidates, links them to the source episode, then marks the operation complete or failed.
 6. The caller can poll the operation endpoint. A later search returns the created memories.
 
-The local worker uses one provider/model configuration for the whole development instance. Episode content leaves the local service when extraction runs, so review the provider's current data-use and retention terms before sending sensitive conversations. Use synthetic examples while developing.
+Each worker operation selects the model profile for the episode's authenticated tenant; if that tenant has no profile, the worker uses the service-wide environment configuration. Episode content leaves the local service when extraction runs, so review the provider's current data-use and retention terms before sending sensitive conversations. Use synthetic examples while developing.
 
 ### Direct memory write
 
