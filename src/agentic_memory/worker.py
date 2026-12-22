@@ -1,6 +1,7 @@
 """Poll durable extraction operations and turn episodes into memories."""
 
 import logging
+import os
 import random
 import time
 from datetime import datetime, timedelta, timezone
@@ -279,7 +280,8 @@ def run_worker() -> None:
     logging.basicConfig(level=logging.INFO)
     from prometheus_client import start_http_server
 
-    start_http_server(8001, addr="0.0.0.0")
+    metrics_port = int(os.getenv("MEMORY_WORKER_METRICS_PORT", "8003"))
+    start_http_server(metrics_port, addr="0.0.0.0")
     embedding_provider = get_embedding_provider()
     logger.info("Memory extraction worker started")
     try:

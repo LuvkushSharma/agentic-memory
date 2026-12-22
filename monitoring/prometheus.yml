@@ -13,4 +13,4 @@ scrape_configs:
 
   - job_name: agentic-memory-worker
     static_configs:
-      - targets: [worker:8001]
+      - targets: [worker:8003]
