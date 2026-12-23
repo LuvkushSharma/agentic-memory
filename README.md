@@ -230,6 +230,7 @@ FastAPI publishes an OpenAPI schema and interactive Swagger UI at `/docs` while 
 | `GET` | `/health` | Liveness check | Available |
 | `GET` | `/ready` | Storage connectivity check | Available |
 | `POST` | `/v1/episodes` | Record an event and enqueue memory extraction | Available |
+| `GET` | `/v1/episodes/{episode_id}` | Read a source event within the authenticated tenant | Available |
 | `DELETE` | `/v1/episodes/{episode_id}` | Delete an episode and its linked derived data within scope | Available |
 | `POST` | `/v1/memories` | Create a scoped, typed memory | Available |
 | `POST` | `/v1/memories/search` | Hybrid by default; lexical or semantic mode is selectable | Available |

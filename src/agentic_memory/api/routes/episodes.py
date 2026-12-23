@@ -13,14 +13,44 @@ from agentic_memory.api.auth import authenticated_tenant
 from agentic_memory.api.schemas.episodes import (
     EpisodeCreateRequest,
     EpisodeIngestResponse,
+    EpisodeResponse,
     OperationListResponse,
     OperationResponse,
 )
+from agentic_memory.api.schemas.memories import MemoryScope
 from agentic_memory.database import get_db_session
 from agentic_memory.config import get_episode_retention_days
 from agentic_memory.models import Episode, Memory, Operation
 
 router = APIRouter(prefix="/v1", tags=["episodes"])
+
+
+@router.get("/episodes/{episode_id}", response_model=EpisodeResponse)
+def get_episode(
+    episode_id: str,
+    tenant_id: str = Depends(authenticated_tenant),
+    session: Session = Depends(get_db_session),
+) -> EpisodeResponse:
+    """Return an episode and its source text only within the authenticated tenant."""
+    episode = session.scalar(
+        select(Episode).where(Episode.id == episode_id, Episode.tenant_id == tenant_id)
+    )
+    if episode is None:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    return EpisodeResponse(
+        id=episode.id,
+        scope=MemoryScope(
+            user_id=episode.user_id,
+            agent_id=episode.agent_id,
+            session_id=episode.session_id,
+        ),
+        source=episode.source,
+        content=episode.content,
+        occurred_at=episode.occurred_at,
+        expires_at=episode.expires_at,
+        created_at=episode.created_at,
+        metadata=episode.attributes,
+    )
 
 
 def _encode_operation_cursor(operation: Operation) -> str:

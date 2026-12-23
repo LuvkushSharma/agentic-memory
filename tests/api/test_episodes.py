@@ -49,6 +49,54 @@ def test_episode_ingestion_defaults_source_and_occurrence_time(client: TestClien
     assert response.json()["episode_id"]
 
 
+def test_episode_detail_returns_source_event_for_its_tenant(client: TestClient) -> None:
+    submitted = client.post(
+        "/v1/episodes",
+        json={
+            "scope": {"user_id": "detail-user", "agent_id": "agent-1"},
+            "source": "conversation",
+            "content": "The user prefers concise explanations.",
+            "metadata": {"channel": "chat"},
+        },
+    )
+    response = client.get(f"/v1/episodes/{submitted.json()['episode_id']}")
+
+    assert response.status_code == 200
+    assert response.json()["content"] == "The user prefers concise explanations."
+    assert response.json()["scope"] == {"user_id": "detail-user", "agent_id": "agent-1", "session_id": None}
+    assert response.json()["metadata"] == {"channel": "chat"}
+
+
+def test_episode_detail_does_not_cross_tenant_boundary(client: TestClient) -> None:
+    submitted = client.post(
+        "/v1/episodes",
+        json={"scope": {"user_id": "private-user"}, "content": "Private source."},
+    )
+    other_key = "am_live_other-tenant-read-key"
+    from agentic_memory.api.auth import api_key_prefix, hash_api_key
+    from agentic_memory.models import APIKey
+
+    session_gen = app.dependency_overrides[get_db_session]()
+    session = next(session_gen)
+    session.add(
+        APIKey(
+            id="other-tenant-read-key",
+            tenant_id="other-tenant",
+            name="test",
+            key_prefix=api_key_prefix(other_key),
+            key_hash=hash_api_key(other_key),
+        )
+    )
+    session.commit()
+    session_gen.close()
+    response = client.get(
+        f"/v1/episodes/{submitted.json()['episode_id']}",
+        headers={"Authorization": f"Bearer {other_key}"},
+    )
+
+    assert response.status_code == 404
+
+
 def test_configured_default_episode_ttl_is_applied(
     client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
