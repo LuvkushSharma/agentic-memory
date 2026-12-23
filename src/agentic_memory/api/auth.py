@@ -2,11 +2,13 @@
 
 import hashlib
 import hmac
+import os
+import re
 from datetime import datetime, timezone
 from secrets import token_urlsafe
 from uuid import uuid4
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -34,14 +36,22 @@ def api_key_prefix(key: str) -> str:
 
 def authenticated_tenant(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    routed_tenant: str | None = Header(default=None, alias="X-Tenant-ID"),
+    gateway_key: str | None = Header(default=None, alias="X-Memory-Gateway-Key"),
     session: Session = Depends(get_db_session),
 ) -> str:
-    """Return tenant identity from a valid key; never trust request-body tenant IDs."""
+    """Resolve a tenant from a personal key or trusted platform gateway."""
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="A valid bearer API key is required",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    configured_gateway_key = os.getenv("MEMORY_GATEWAY_KEY", "").strip()
+    if configured_gateway_key and gateway_key and hmac.compare_digest(gateway_key, configured_gateway_key):
+        if not routed_tenant or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", routed_tenant):
+            raise HTTPException(status_code=400, detail="A valid X-Tenant-ID is required for gateway requests")
+        return routed_tenant
+
     if credentials is None or credentials.scheme.casefold() != "bearer":
         raise unauthorized
 

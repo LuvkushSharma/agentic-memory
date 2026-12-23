@@ -29,6 +29,31 @@ def test_protected_routes_reject_missing_and_invalid_bearer_keys(
     assert invalid.headers["www-authenticate"] == "Bearer"
 
 
+def test_platform_gateway_can_route_only_with_shared_gateway_key(
+    client: TestClient, monkeypatch
+) -> None:
+    monkeypatch.setenv("MEMORY_GATEWAY_KEY", "test-shared-gateway-secret")
+    payload = {"scope": {"user_id": "user-1"}, "query": "private"}
+    accepted = client.post(
+        "/v1/memories/search",
+        json=payload,
+        headers={"X-Memory-Gateway-Key": "test-shared-gateway-secret", "X-Tenant-ID": "signup_tenant-123"},
+    )
+    rejected = client.post(
+        "/v1/memories/search",
+        json=payload,
+        headers={"Authorization": "", "X-Memory-Gateway-Key": "wrong-secret", "X-Tenant-ID": "signup_tenant-123"},
+    )
+    malformed = client.post(
+        "/v1/memories/search",
+        json=payload,
+        headers={"X-Memory-Gateway-Key": "test-shared-gateway-secret", "X-Tenant-ID": "../demo"},
+    )
+    assert accepted.status_code == 200
+    assert rejected.status_code == 401
+    assert malformed.status_code == 400
+
+
 def test_health_endpoints_remain_public(client: TestClient) -> None:
     assert client.get("/health", headers={"Authorization": ""}).status_code == 200
     assert client.get("/ready", headers={"Authorization": ""}).status_code == 200
