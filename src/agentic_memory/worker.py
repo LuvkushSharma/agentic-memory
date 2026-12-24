@@ -10,9 +10,6 @@ from threading import Thread
 from uuid import uuid4
 from wsgiref.simple_server import make_server
 
-from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.orm import Session
-
 from agentic_memory.config import get_tenant_llm_settings
 from agentic_memory.database import SessionFactory
 from agentic_memory.memory.extraction import MemoryExtractor
@@ -30,6 +27,7 @@ from agentic_memory.metrics import (
     WORKER_FAILED_OPERATIONS,
     WORKER_QUEUE_DEPTH,
 )
+from agentic_memory.persistence import PersistenceRepository, SQLAlchemyRepository, get_repository
 
 logger = logging.getLogger("agentic_memory.worker")
 POLL_INTERVAL_SECONDS = 1
@@ -44,6 +42,12 @@ RETRYABLE_CONNECTION_ERRORS = {
     "ReadTimeout",
     "Timeout",
 }
+
+
+def _repository() -> PersistenceRepository:
+    if os.getenv("PERSISTENCE_PROVIDER", "sqlalchemy").strip().casefold() == "mongodb":
+        return get_repository()
+    return SQLAlchemyRepository(SessionFactory)
 
 
 def _is_retryable(exc: Exception) -> bool:
@@ -62,70 +66,7 @@ def _claim_next_operation() -> str | None:
     """Atomically claim ready work or reclaim work whose worker lease expired."""
     now = datetime.now(timezone.utc)
     lease_expires_at = now + timedelta(seconds=LEASE_DURATION_SECONDS)
-    pinecone = get_vector_store_provider() == "pinecone"
-    if pinecone:
-        upsert_vectors(
-            tenant_id=episode_copy.tenant_id,
-            records=[
-                {"id": memory.id, "metadata": metadata_for_memory(memory, embedding_provider.model)}
-                for memory in memories
-            ],
-            vectors=memory_vectors,
-        )
-
-    with SessionFactory.begin() as session:
-        # A worker can die repeatedly without reaching the normal exception
-        # handler. Stop reclaiming once those crashed attempts use the budget.
-        session.execute(
-            update(Operation)
-            .where(
-                Operation.status == "running",
-                Operation.lease_expires_at.is_not(None),
-                Operation.lease_expires_at <= now,
-                Operation.attempt_count >= Operation.max_attempts,
-            )
-            .values(
-                status="failed",
-                finished_at=now,
-                lease_expires_at=None,
-                next_attempt_at=None,
-                error_summary="Worker lease expired after the maximum attempts.",
-            )
-        )
-    pending_ready = and_(
-        Operation.status == "pending",
-        or_(Operation.next_attempt_at.is_(None), Operation.next_attempt_at <= now),
-    )
-    lease_expired = and_(
-        Operation.status == "running",
-        Operation.lease_expires_at.is_not(None),
-        Operation.lease_expires_at <= now,
-        Operation.attempt_count < Operation.max_attempts,
-    )
-    claimable = or_(pending_ready, lease_expired)
-    with SessionFactory() as session:
-        operation_id = session.scalar(
-            select(Operation.id)
-            .where(claimable)
-            .order_by(Operation.created_at)
-            .limit(1)
-        )
-        if operation_id is None:
-            return None
-
-        result = session.execute(
-            update(Operation)
-            .where(Operation.id == operation_id, claimable)
-            .values(
-                status="running",
-                attempt_count=Operation.attempt_count + 1,
-                lease_expires_at=lease_expires_at,
-                finished_at=None,
-                error_summary=None,
-            )
-        )
-        session.commit()
-        return operation_id if result.rowcount == 1 else None
+    return _repository().claim_operation(now, lease_expires_at)
 
 
 def _process_operation(
@@ -133,12 +74,12 @@ def _process_operation(
     extractor: MemoryExtractor,
     embedding_provider: EmbeddingProvider,
 ) -> None:
-    with SessionFactory() as session:
-        operation = session.get(Operation, operation_id)
-        episode = session.get(Episode, operation.episode_id) if operation else None
-        if operation is None or episode is None:
-            raise ValueError("The extraction operation or source episode is missing")
-        episode_snapshot = {
+    repository = _repository()
+    operation = repository.get(Operation, operation_id)
+    episode = repository.get(Episode, operation.episode_id) if operation else None
+    if operation is None or episode is None:
+        raise ValueError("The extraction operation or source episode is missing")
+    episode_snapshot = {
             "id": episode.id,
             "tenant_id": episode.tenant_id,
             "user_id": episode.user_id,
@@ -150,7 +91,7 @@ def _process_operation(
             "expires_at": episode.expires_at,
             "created_at": episode.created_at,
             "attributes": episode.attributes,
-        }
+    }
 
     # The provider request happens outside a DB transaction so slow model calls
     # do not keep database locks open.
@@ -183,28 +124,19 @@ def _process_operation(
             )
         )
 
-    with SessionFactory.begin() as session:
-        operation = session.get(Operation, operation_id)
-        if operation is None or operation.status != "running":
-            return
-        session.add_all(memories)
-        session.add_all(
-            [
-                MemoryEmbedding(
-                    memory_id=memory.id,
-                    tenant_id=memory.tenant_id,
-                    model=embedding_provider.model,
-                    dimensions=embedding_provider.dimensions,
-                    embedding=None if pinecone else vector,
-                )
-                for memory, vector in zip(memories, memory_vectors, strict=True)
-            ]
+    pinecone = get_vector_store_provider() == "pinecone"
+    if pinecone and memories:
+        upsert_vectors(
+            tenant_id=episode_copy.tenant_id,
+            records=[
+                {"id": memory.id, "metadata": metadata_for_memory(memory, embedding_provider.model)}
+                for memory in memories
+            ],
+            vectors=memory_vectors,
         )
-        operation.status = "succeeded"
-        operation.finished_at = datetime.now(timezone.utc)
-        operation.error_summary = None
-        operation.next_attempt_at = None
-        operation.lease_expires_at = None
+
+    embeddings = [MemoryEmbedding(memory_id=memory.id, tenant_id=memory.tenant_id, model=embedding_provider.model, dimensions=embedding_provider.dimensions, embedding=None if pinecone else vector) for memory, vector in zip(memories, memory_vectors, strict=True)]
+    repository.complete_operation(operation_id, memories, embeddings, datetime.now(timezone.utc))
 
 
 def refresh_queue_metrics() -> None:
@@ -213,16 +145,10 @@ def refresh_queue_metrics() -> None:
         WORKER_QUEUE_DEPTH.labels(status=status).set(0)
     WORKER_FAILED_OPERATIONS.set(0)
     try:
-        with SessionFactory() as session:
-            rows = session.execute(
-                select(Operation.status, func.count())
-                .group_by(Operation.status)
-            ).all()
-        for status, count in rows:
-            if status in {"pending", "running"}:
-                WORKER_QUEUE_DEPTH.labels(status=status).set(count)
-            elif status == "failed":
-                WORKER_FAILED_OPERATIONS.set(count)
+        repository = _repository()
+        for status in ("pending", "running"):
+            WORKER_QUEUE_DEPTH.labels(status=status).set(repository.count(Operation, {"status": status}))
+        WORKER_FAILED_OPERATIONS.set(repository.count(Operation, {"status": "failed"}))
     except Exception as exc:
         logger.warning("Unable to refresh worker queue metrics (%s)", type(exc).__name__)
 
@@ -239,19 +165,18 @@ def process_one_operation(
     selected_extractor = extractor
     owns_extractor = False
     try:
-        with SessionFactory() as session:
-            operation = session.get(Operation, operation_id)
-            episode = session.get(Episode, operation.episode_id) if operation else None
-            if operation is None or episode is None:
-                raise ValueError("The extraction operation or source episode is missing")
-            tenant_id = episode.tenant_id
-            profile_exists = session.get(TenantLLMProfile, tenant_id) is not None
-            if profile_exists or selected_extractor is None:
-                from agentic_memory.memory.extraction import create_memory_extractor
-
-                settings = get_tenant_llm_settings(session, tenant_id)
-                selected_extractor = create_memory_extractor(settings)
-                owns_extractor = True
+        repository = _repository()
+        operation = repository.get(Operation, operation_id)
+        episode = repository.get(Episode, operation.episode_id) if operation else None
+        if operation is None or episode is None:
+            raise ValueError("The extraction operation or source episode is missing")
+        tenant_id = episode.tenant_id
+        profile_exists = repository.get(TenantLLMProfile, tenant_id) is not None
+        if profile_exists or selected_extractor is None:
+            from agentic_memory.memory.extraction import create_memory_extractor
+            settings = get_tenant_llm_settings(repository, tenant_id)
+            selected_extractor = create_memory_extractor(settings)
+            owns_extractor = True
         assert selected_extractor is not None
         with observation(
             "memory.worker.operation",
@@ -268,24 +193,13 @@ def process_one_operation(
             "Extraction failed for operation %s (%s)", operation_id, type(exc).__name__
         )
         now = datetime.now(timezone.utc)
-        with SessionFactory.begin() as session:
-            operation = session.get(Operation, operation_id)
-            if operation is not None and operation.status == "running":
-                can_retry = _is_retryable(exc) and operation.attempt_count < operation.max_attempts
-                outcome = "retrying" if can_retry else "failed"
-                operation.status = "pending" if can_retry else "failed"
-                operation.finished_at = None if can_retry else now
-                operation.lease_expires_at = None
-                if can_retry:
-                    operation.next_attempt_at = now + timedelta(
-                        seconds=_retry_delay_seconds(operation.attempt_count)
-                    )
-                    operation.error_summary = "Temporary extraction failure; retry scheduled."
-                else:
-                    operation.next_attempt_at = None
-                    operation.error_summary = (
-                        "Extraction failed after retries. Check the configured provider, model, and API key."
-                    )
+        repository = _repository()
+        operation = repository.get(Operation, operation_id)
+        if operation is not None and operation.status == "running":
+            can_retry = _is_retryable(exc) and operation.attempt_count < operation.max_attempts
+            outcome = "retrying" if can_retry else "failed"
+            next_attempt_at = now + timedelta(seconds=_retry_delay_seconds(operation.attempt_count)) if can_retry else None
+            repository.update_one(Operation, {"id": operation_id, "status": "running"}, {"status": "pending" if can_retry else "failed", "finished_at": None if can_retry else now, "lease_expires_at": None, "next_attempt_at": next_attempt_at, "error_summary": "Temporary extraction failure; retry scheduled." if can_retry else "Extraction failed after retries. Check the configured provider, model, and API key."})
     finally:
         WORKER_OPERATIONS.labels(outcome=outcome).inc()
         WORKER_OPERATION_DURATION.observe(time.perf_counter() - started)

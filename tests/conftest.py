@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 from agentic_memory.api.auth import api_key_prefix, hash_api_key
 from agentic_memory.api.routes import memories as memory_routes
 from agentic_memory.database import get_db_session
+from agentic_memory.persistence import SQLAlchemyRepository, get_repository
 from agentic_memory.main import app
 from agentic_memory.models import APIKey, Base
 
@@ -99,7 +100,11 @@ def client(
         with database() as session:
             yield session
 
+    def override_get_repository() -> SQLAlchemyRepository:
+        return SQLAlchemyRepository(database)
+
     app.dependency_overrides[get_db_session] = override_get_db_session
+    app.dependency_overrides[get_repository] = override_get_repository
     try:
         with database() as session:
             session.add(

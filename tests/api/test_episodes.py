@@ -328,14 +328,11 @@ def test_data_api_rate_limit_returns_retry_after(
 def test_readiness_returns_service_unavailable_when_database_fails(
     client: TestClient,
 ) -> None:
-    class UnavailableSession:
-        def execute(self, _statement: object) -> None:
+    class UnavailableRepository:
+        def check_connection(self) -> None:
             raise SQLAlchemyError("database unavailable")
-
-    def unavailable_session():
-        yield UnavailableSession()
-
-    app.dependency_overrides[get_db_session] = unavailable_session
+    from agentic_memory.persistence import get_repository
+    app.dependency_overrides[get_repository] = UnavailableRepository
     response = client.get("/ready")
 
     assert response.status_code == 503

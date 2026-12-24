@@ -1,9 +1,6 @@
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
 
 from agentic_memory.api.auth import authenticated_tenant
 from agentic_memory.api.schemas.memories import (
@@ -14,7 +11,7 @@ from agentic_memory.api.schemas.memories import (
     MemorySearchRequest,
     MemorySearchResponse,
 )
-from agentic_memory.database import get_db_session
+from agentic_memory.persistence import PersistenceConflict, PersistenceRepository, get_repository
 from agentic_memory.memory.embeddings import embedding_provider_dependency
 from agentic_memory.memory.retrieval import (
     lexical_search,
@@ -32,14 +29,14 @@ from agentic_memory.models import Episode, Memory, MemoryEmbedding
 router = APIRouter(prefix="/v1/memories", tags=["memories"])
 
 
-def _scope_filters(scope: MemoryScope, tenant_id: str) -> list[object]:
-    filters: list[object] = [Memory.tenant_id == tenant_id]
+def _scope_filter(scope: MemoryScope, tenant_id: str) -> dict[str, str]:
+    filters = {"tenant_id": tenant_id}
     if scope.user_id is not None:
-        filters.append(Memory.user_id == scope.user_id)
+        filters["user_id"] = scope.user_id
     if scope.agent_id is not None:
-        filters.append(Memory.agent_id == scope.agent_id)
+        filters["agent_id"] = scope.agent_id
     if scope.session_id is not None:
-        filters.append(Memory.session_id == scope.session_id)
+        filters["session_id"] = scope.session_id
     return filters
 
 
@@ -81,10 +78,10 @@ def _to_response(memory: Memory) -> MemoryResponse:
 def create_memory(
     request: MemoryCreateRequest,
     tenant_id: str = Depends(authenticated_tenant),
-    session: Session = Depends(get_db_session),
+    repository: PersistenceRepository = Depends(get_repository),
 ) -> MemoryResponse:
     if request.episode_id is not None:
-        episode = session.get(Episode, request.episode_id)
+        episode = repository.get(Episode, request.episode_id)
         if episode is None or episode.tenant_id != tenant_id:
             raise HTTPException(status_code=404, detail="Source episode not found")
         if any(
@@ -120,18 +117,6 @@ def create_memory(
         valid_until=request.valid_until,
         attributes=request.metadata,
     )
-    session.add_all(
-        [
-            memory,
-            MemoryEmbedding(
-                memory_id=memory.id,
-                tenant_id=tenant_id,
-                model=embedding_provider.model,
-                dimensions=embedding_provider.dimensions,
-                embedding=vector if get_vector_store_provider() == "local" else None,
-            ),
-        ]
-    )
     if get_vector_store_provider() == "pinecone":
         try:
             upsert_vectors(
@@ -145,10 +130,15 @@ def create_memory(
                 detail="Memory vector store is temporarily unavailable",
             ) from exc
     try:
-        session.commit()
-        session.refresh(memory)
-    except IntegrityError as exc:
-        session.rollback()
+        repository.insert_many([
+            memory,
+            MemoryEmbedding(
+                memory_id=memory.id, tenant_id=tenant_id,
+                model=embedding_provider.model, dimensions=embedding_provider.dimensions,
+                embedding=vector if get_vector_store_provider() == "local" else None,
+            ),
+        ])
+    except PersistenceConflict as exc:
         raise HTTPException(status_code=409, detail="Memory could not be saved") from exc
     return _to_response(memory)
 
@@ -157,12 +147,12 @@ def create_memory(
 def search_memories(
     request: MemorySearchRequest,
     tenant_id: str = Depends(authenticated_tenant),
-    session: Session = Depends(get_db_session),
+    repository: PersistenceRepository = Depends(get_repository),
 ) -> MemorySearchResponse:
     candidate_limit = min(200, request.limit * 4)
     lexical_hits = (
         lexical_search(
-            session,
+            repository,
             query=request.query,
             scope=request.scope,
             tenant_id=tenant_id,
@@ -178,7 +168,7 @@ def search_memories(
             embedding_provider = embedding_provider_dependency()
             query_vector = embedding_provider.embed_query(request.query)
             semantic_hits = semantic_search(
-                session,
+                repository,
                 query_vector=query_vector,
                 model=embedding_provider.model,
                 scope=request.scope,
@@ -218,12 +208,10 @@ def get_memory(
     agent_id: str | None = Query(default=None, min_length=1, max_length=256),
     session_id: str | None = Query(default=None, min_length=1, max_length=256),
     tenant_id: str = Depends(authenticated_tenant),
-    session: Session = Depends(get_db_session),
+    repository: PersistenceRepository = Depends(get_repository),
 ) -> MemoryResponse:
     scope = _scope_from_query(user_id, agent_id, session_id)
-    memory = session.scalar(
-        select(Memory).where(Memory.id == memory_id, *_scope_filters(scope, tenant_id))
-    )
+    memory = repository.find_one(Memory, {"id": memory_id, **_scope_filter(scope, tenant_id)})
     if memory is None:
         raise HTTPException(status_code=404, detail="Memory not found")
     return _to_response(memory)
@@ -236,12 +224,10 @@ def delete_memory(
     agent_id: str | None = Query(default=None, min_length=1, max_length=256),
     session_id: str | None = Query(default=None, min_length=1, max_length=256),
     tenant_id: str = Depends(authenticated_tenant),
-    session: Session = Depends(get_db_session),
+    repository: PersistenceRepository = Depends(get_repository),
 ) -> Response:
     scope = _scope_from_query(user_id, agent_id, session_id)
-    memory = session.scalar(
-        select(Memory).where(Memory.id == memory_id, *_scope_filters(scope, tenant_id))
-    )
+    memory = repository.find_one(Memory, {"id": memory_id, **_scope_filter(scope, tenant_id)})
     if memory is None:
         raise HTTPException(status_code=404, detail="Memory not found")
     try:
@@ -251,6 +237,6 @@ def delete_memory(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Memory vector store is temporarily unavailable",
         ) from exc
-    session.delete(memory)
-    session.commit()
+    repository.delete_one(MemoryEmbedding, {"memory_id": memory_id, "tenant_id": tenant_id})
+    repository.delete_one(Memory, {"id": memory_id, "tenant_id": tenant_id})
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -1,20 +1,19 @@
 """Administrative commands for provisioning and revoking tenant API keys."""
 
 import argparse
+import os
 import re
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
-from sqlalchemy.orm import Session, sessionmaker
-
 from agentic_memory.api.auth import provision_api_key
 from agentic_memory.database import SessionFactory
+from agentic_memory.persistence import PersistenceRepository, SQLAlchemyRepository, get_repository
 from agentic_memory.memory.embeddings import (
     EmbeddingProvider,
     close_embedding_provider,
     get_embedding_provider,
 )
-from agentic_memory.models import APIKey, Episode, Memory, MemoryEmbedding, TenantLLMProfile
+from agentic_memory.models import APIKey, Episode, Memory, MemoryEmbedding, Operation, TenantLLMProfile
 from agentic_memory.memory.vector_store import (
     delete_vectors,
     get_vector_store_provider,
@@ -24,42 +23,27 @@ from agentic_memory.memory.vector_store import (
 
 
 def backfill_embeddings(
-    *, provider: EmbeddingProvider, batch_size: int = 100
+    *, provider: EmbeddingProvider, batch_size: int = 100,
+    repository: PersistenceRepository | None = None,
 ) -> int:
     """Create missing vectors or replace vectors from an older model in batches."""
     if not 1 <= batch_size <= 500:
         raise ValueError("batch_size must be between 1 and 500")
+    repository = repository or (SQLAlchemyRepository(SessionFactory) if os.getenv("PERSISTENCE_PROVIDER", "sqlalchemy").strip().casefold() != "mongodb" else get_repository())
+    memories = repository.find_many(Memory, sort=("created_at", 1))
+    embedding_by_id = {row.memory_id: row for row in repository.find_many(MemoryEmbedding)}
+    stale = [row for row in memories if (embedding_by_id.get(row.id) is None or embedding_by_id[row.id].model != provider.model or embedding_by_id[row.id].dimensions != provider.dimensions)]
     updated_count = 0
-    while True:
-        with SessionFactory() as session:
-            rows = session.execute(
-                select(Memory.id, Memory.content)
-                .outerjoin(MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id)
-                .where(
-                    MemoryEmbedding.memory_id.is_(None)
-                    | (MemoryEmbedding.model != provider.model)
-                    | (MemoryEmbedding.dimensions != provider.dimensions)
-                )
-                .order_by(Memory.created_at, Memory.id)
-                .limit(batch_size)
-            ).all()
-        if not rows:
-            return updated_count
-
-        vectors = provider.embed_documents([content for _memory_id, content in rows])
+    for start in range(0, len(stale), batch_size):
+        rows = stale[start:start + batch_size]
+        vectors = provider.embed_documents([row.content for row in rows])
         if len(vectors) != len(rows):
             raise RuntimeError("Embedding provider returned an unexpected result count")
         pinecone = get_vector_store_provider() == "pinecone"
         if pinecone:
-            with SessionFactory() as session:
-                memories = {memory.id: memory for memory in session.scalars(
-                    select(Memory).where(Memory.id.in_([memory_id for memory_id, _ in rows]))
-                )}
             grouped: dict[str, list[tuple[Memory, list[float]]]] = {}
-            for (memory_id, _content), vector in zip(rows, vectors, strict=True):
-                memory = memories.get(memory_id)
-                if memory is not None:
-                    grouped.setdefault(memory.tenant_id, []).append((memory, vector))
+            for memory, vector in zip(rows, vectors, strict=True):
+                grouped.setdefault(memory.tenant_id, []).append((memory, vector))
             for tenant_id, items in grouped.items():
                 upsert_vectors(
                     tenant_id=tenant_id,
@@ -69,65 +53,43 @@ def backfill_embeddings(
                     ],
                     vectors=[vector for _memory, vector in items],
                 )
-        updated_in_batch = 0
-        with SessionFactory.begin() as session:
-            for (memory_id, _content), vector in zip(rows, vectors, strict=True):
-                memory = session.get(Memory, memory_id)
-                if memory is None:
-                    continue
-                embedding = session.get(MemoryEmbedding, memory_id)
-                if embedding is None:
-                    embedding = MemoryEmbedding(
-                        memory_id=memory_id,
-                        tenant_id=memory.tenant_id,
-                        model=provider.model,
-                        dimensions=provider.dimensions,
-                        embedding=None if pinecone else vector,
-                    )
-                    session.add(embedding)
-                else:
-                    embedding.model = provider.model
-                    embedding.dimensions = provider.dimensions
-                    embedding.embedding = None if pinecone else vector
-                updated_in_batch += 1
-        updated_count += updated_in_batch
+        for memory, vector in zip(rows, vectors, strict=True):
+            embedding = embedding_by_id.get(memory.id)
+            if embedding is None:
+                embedding = MemoryEmbedding(memory_id=memory.id, tenant_id=memory.tenant_id, model=provider.model, dimensions=provider.dimensions, embedding=None if pinecone else vector)
+                repository.insert_many([embedding])
+            else:
+                repository.update_one(MemoryEmbedding, {"memory_id": memory.id}, {"model": provider.model, "dimensions": provider.dimensions, "embedding": None if pinecone else vector})
+            updated_count += 1
+    return updated_count
 
 
 def purge_expired_episodes(
-    *, batch_size: int = 500, session_factory: sessionmaker[Session] = SessionFactory
+    *, batch_size: int = 500, repository: PersistenceRepository | None = None,
+    session_factory=None,
 ) -> int:
     """Permanently remove expired episodes and memories derived from them."""
     if not 1 <= batch_size <= 5_000:
         raise ValueError("batch_size must be between 1 and 5000")
+    repository = repository or (SQLAlchemyRepository(session_factory or SessionFactory) if session_factory is not None or os.getenv("PERSISTENCE_PROVIDER", "sqlalchemy").strip().casefold() != "mongodb" else get_repository())
+    expired = repository.find_many(Episode, {"expires_at": {"$exists": True, "$lte": datetime.now(timezone.utc)}}, sort=("expires_at", 1))
     removed = 0
-    while True:
-        with session_factory() as session:
-            episode_ids = list(
-                session.scalars(
-                    select(Episode.id)
-                    .where(
-                        Episode.expires_at.is_not(None),
-                        Episode.expires_at <= datetime.now(timezone.utc),
-                    )
-                    .order_by(Episode.expires_at, Episode.id)
-                    .limit(batch_size)
-                )
-            )
-        if not episode_ids:
-            return removed
-        with session_factory() as session:
-            memories = session.execute(
-                select(Memory.id, Memory.tenant_id).where(Memory.episode_id.in_(episode_ids))
-            ).all()
+    for start in range(0, len(expired), batch_size):
+        episodes = expired[start:start + batch_size]
+        episode_ids = [episode.id for episode in episodes]
+        memories = repository.find_many(Memory, {"episode_id": {"$in": episode_ids}})
         by_tenant: dict[str, list[str]] = {}
-        for memory_id, tenant_id in memories:
-            by_tenant.setdefault(tenant_id, []).append(memory_id)
+        for memory in memories:
+            by_tenant.setdefault(memory.tenant_id, []).append(memory.id)
         for tenant_id, memory_ids in by_tenant.items():
             delete_vectors(tenant_id=tenant_id, memory_ids=memory_ids)
-        with session_factory.begin() as session:
-            session.execute(delete(Memory).where(Memory.episode_id.in_(episode_ids)))
-            result = session.execute(delete(Episode).where(Episode.id.in_(episode_ids)))
-            removed += max(result.rowcount or 0, 0)
+        if episode_ids:
+            repository.delete_many(MemoryEmbedding, {"memory_id": {"$in": [memory.id for memory in memories]}})
+            repository.delete_many(Memory, {"episode_id": {"$in": episode_ids}})
+            repository.delete_many(Operation, {"episode_id": {"$in": episode_ids}})
+            repository.delete_many(Episode, {"id": {"$in": episode_ids}})
+            removed += len(episode_ids)
+    return removed
 
 
 def main() -> int:
@@ -179,9 +141,8 @@ def main() -> int:
             if args.expires_in_days is not None
             else None
         )
-        with SessionFactory() as session:
-            record, key = provision_api_key(
-                session,
+        record, key = provision_api_key(
+                get_repository(),
                 tenant_id=args.tenant_id,
                 name=args.name,
                 expires_at=expires_at,
@@ -223,20 +184,18 @@ def main() -> int:
             parser.error("--credential-env-name must be a valid uppercase environment name")
         if not args.model.strip():
             parser.error("--model cannot be blank")
-        with SessionFactory.begin() as session:
-            record = session.get(TenantLLMProfile, args.tenant_id)
-            if record is None:
+        repository = get_repository()
+        record = repository.get(TenantLLMProfile, args.tenant_id)
+        if record is None:
                 record = TenantLLMProfile(
                     tenant_id=args.tenant_id,
                     provider=args.provider,
                     model=args.model.strip(),
                     credential_env_name=args.credential_env_name,
                 )
-                session.add(record)
-            else:
-                record.provider = args.provider
-                record.model = args.model.strip()
-                record.credential_env_name = args.credential_env_name
+                repository.insert_many([record])
+        else:
+                repository.update_one(TenantLLMProfile, {"tenant_id": args.tenant_id}, {"provider": args.provider, "model": args.model.strip(), "credential_env_name": args.credential_env_name})
         print(
             f"Updated extraction profile for tenant {args.tenant_id}: "
             f"{args.provider}/{args.model.strip()} using secret reference "
@@ -245,27 +204,21 @@ def main() -> int:
         return 0
 
     if args.command == "delete-llm-profile":
-        with SessionFactory.begin() as session:
-            record = session.get(TenantLLMProfile, args.tenant_id)
-            if record is None:
+        repository = get_repository()
+        if repository.get(TenantLLMProfile, args.tenant_id) is None:
                 print(f"No extraction profile found for tenant {args.tenant_id}.")
                 return 1
-            session.delete(record)
+        repository.delete_one(TenantLLMProfile, {"tenant_id": args.tenant_id})
         print(f"Removed extraction profile for tenant {args.tenant_id}.")
         return 0
 
-    with SessionFactory.begin() as session:
-        record = session.scalar(
-            select(APIKey).where(
-                APIKey.key_prefix == args.prefix,
-                APIKey.revoked_at.is_(None),
-            )
-        )
-        if record is None:
+    repository = get_repository()
+    record = repository.find_one(APIKey, {"key_prefix": args.prefix, "revoked_at": None})
+    if record is None:
             print("No active API key found for that prefix.")
             return 1
-        record.revoked_at = datetime.now(timezone.utc)
-        print(f"Revoked key {record.key_prefix} for tenant {record.tenant_id}.")
+    repository.update_one(APIKey, {"key_prefix": args.prefix, "revoked_at": None}, {"revoked_at": datetime.now(timezone.utc)})
+    print(f"Revoked key {record.key_prefix} for tenant {record.tenant_id}.")
     return 0
 
 

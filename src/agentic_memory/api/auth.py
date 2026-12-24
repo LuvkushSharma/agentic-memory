@@ -10,10 +10,8 @@ from uuid import uuid4
 
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from agentic_memory.persistence import PersistenceRepository, get_repository
 
-from agentic_memory.database import get_db_session
 from agentic_memory.models import APIKey
 
 _bearer = HTTPBearer(auto_error=False)
@@ -38,7 +36,7 @@ def authenticated_tenant(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     routed_tenant: str | None = Header(default=None, alias="X-Tenant-ID"),
     gateway_key: str | None = Header(default=None, alias="X-Memory-Gateway-Key"),
-    session: Session = Depends(get_db_session),
+    repository: PersistenceRepository = Depends(get_repository),
 ) -> str:
     """Resolve a tenant from a personal key or trusted platform gateway."""
     unauthorized = HTTPException(
@@ -61,9 +59,7 @@ def authenticated_tenant(
         raise unauthorized
 
     provided_key = credentials.credentials
-    key_record = session.scalar(
-        select(APIKey).where(APIKey.key_prefix == api_key_prefix(provided_key))
-    )
+    key_record = repository.find_one(APIKey, {"key_prefix": api_key_prefix(provided_key)})
     if key_record is None or not hmac.compare_digest(
         key_record.key_hash, hash_api_key(provided_key)
     ):
@@ -82,7 +78,7 @@ def authenticated_tenant(
 
 
 def provision_api_key(
-    session: Session,
+    repository: PersistenceRepository,
     *,
     tenant_id: str,
     name: str,
@@ -98,7 +94,5 @@ def provision_api_key(
         key_hash=hash_api_key(key),
         expires_at=expires_at,
     )
-    session.add(record)
-    session.commit()
-    session.refresh(record)
+    repository.insert_many([record])
     return record, key

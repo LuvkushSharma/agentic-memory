@@ -1,6 +1,7 @@
 """Configuration loaded from the process environment and local .env file."""
 
 import os
+from urllib.parse import quote, urlsplit
 from dataclasses import dataclass
 from typing import Literal
 
@@ -10,6 +11,23 @@ from agentic_memory.models import TenantLLMProfile
 from dotenv import load_dotenv
 
 load_dotenv(override=False)
+
+
+def get_mongo_connection() -> tuple[str, str]:
+    """Build Atlas URI from a host template and separately stored credentials."""
+    template = os.getenv("MONGO_DB_URI_TEMPLATE", "").strip()
+    username = os.getenv("MONGO_DB_USER_NAME", "").strip()
+    password = os.getenv("MONGO_DB_USER_PASSWORD", "")
+    database = os.getenv("MONGO_DB_NAME", "agentic_memory").strip() or "agentic_memory"
+    parsed = urlsplit(template)
+    if not template or not username or not password:
+        raise RuntimeError("MongoDB persistence requires MONGO_DB_URI_TEMPLATE, MONGO_DB_USER_NAME, and MONGO_DB_USER_PASSWORD")
+    if parsed.scheme not in {"mongodb", "mongodb+srv"} or not parsed.hostname:
+        raise RuntimeError("MONGO_DB_URI_TEMPLATE must be a MongoDB Atlas connection URI")
+    host = parsed.netloc.rsplit("@", 1)[-1]
+    options = parsed.query or "retryWrites=true&w=majority&appName=AgenticMemory"
+    uri = f"{parsed.scheme}://{quote(username, safe='')}:{quote(password, safe='')}@{host}/{quote(database, safe='')}?{options}"
+    return uri, database
 
 ProviderName = Literal["google", "openrouter"]
 GeminiThinkingLevel = Literal["low", "medium", "high"]
@@ -93,14 +111,14 @@ def get_llm_settings() -> LLMSettings:
     return LLMSettings(provider=provider, model=model, api_key=api_key)
 
 
-def get_tenant_llm_settings(session: Session, tenant_id: str) -> LLMSettings:
+def get_tenant_llm_settings(session: Session | object, tenant_id: str) -> LLMSettings:
     """Resolve a tenant profile while keeping its credential outside the DB.
 
     The database holds only the name of an environment variable provisioned by
     the operator. A later deployment can replace this resolver with a managed
     secret manager without changing the worker or stored profile contract.
     """
-    profile = session.get(TenantLLMProfile, tenant_id)
+    profile = session.get(TenantLLMProfile, tenant_id) if isinstance(session, Session) else session.get(TenantLLMProfile, tenant_id)  # type: ignore[attr-defined]
     if profile is None:
         return get_llm_settings()
 
