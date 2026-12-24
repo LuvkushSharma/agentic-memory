@@ -1,7 +1,9 @@
 from contextlib import asynccontextmanager
+import hmac
+import os
 from time import perf_counter
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, Request, HTTPException
 from fastapi.responses import Response
 
 from agentic_memory.api.routes.health import router as health_router
@@ -34,8 +36,14 @@ app.include_router(memories_router)
 
 
 @app.get("/metrics", include_in_schema=False)
-async def metrics_endpoint() -> Response:
-    """Expose scrapeable service metrics. Restrict access at the network layer."""
+async def metrics_endpoint(authorization: str | None = Header(default=None)) -> Response:
+    """Expose metrics only to an operator holding the metrics bearer token."""
+    expected = os.getenv("MEMORY_METRICS_TOKEN", "").strip()
+    provided = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
+    if len(expected) < 32:
+        raise HTTPException(status_code=503, detail="Metrics authentication is not configured")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Metrics authorization is required", headers={"WWW-Authenticate": "Bearer"})
     body, content_type = render_metrics()
     return Response(content=body, media_type=content_type)
 

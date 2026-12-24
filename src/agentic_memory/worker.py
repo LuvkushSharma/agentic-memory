@@ -1,11 +1,14 @@
 """Poll durable extraction operations and turn episodes into memories."""
 
 import logging
+import hmac
 import os
 import random
 import time
 from datetime import datetime, timedelta, timezone
+from threading import Thread
 from uuid import uuid4
+from wsgiref.simple_server import make_server
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
@@ -278,10 +281,25 @@ def process_one_operation(
 
 def run_worker() -> None:
     logging.basicConfig(level=logging.INFO)
-    from prometheus_client import start_http_server
+    from prometheus_client import make_wsgi_app
 
     metrics_port = int(os.getenv("MEMORY_WORKER_METRICS_PORT", "8003"))
-    start_http_server(metrics_port, addr="0.0.0.0")
+    metrics_host = os.getenv("MEMORY_WORKER_METRICS_HOST", "127.0.0.1")
+    metrics_token = os.getenv("MEMORY_WORKER_METRICS_TOKEN", "").strip()
+    metrics_app = make_wsgi_app()
+
+    def protected_metrics(environ, start_response):  # type: ignore[no-untyped-def]
+        authorization = environ.get("HTTP_AUTHORIZATION", "")
+        if len(metrics_token) < 32:
+            start_response("503 Service Unavailable", [("Content-Type", "text/plain")])
+            return [b"Worker metrics authentication is not configured"]
+        if not hmac.compare_digest(authorization, f"Bearer {metrics_token}"):
+            start_response("401 Unauthorized", [("Content-Type", "text/plain"), ("WWW-Authenticate", "Bearer")])
+            return [b"Worker metrics authorization is required"]
+        return metrics_app(environ, start_response)
+
+    metrics_server = make_server(metrics_host, metrics_port, protected_metrics)
+    Thread(target=metrics_server.serve_forever, name="protected-worker-metrics", daemon=True).start()
     embedding_provider = get_embedding_provider()
     logger.info("Memory extraction worker started")
     try:

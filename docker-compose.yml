@@ -51,6 +51,7 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://agentic_memory:${POSTGRES_PASSWORD}@db:5432/agentic_memory
+      MEMORY_WORKER_METRICS_HOST: 0.0.0.0
     command: ["python", "-m", "agentic_memory.worker"]
     depends_on:
       migrate:
@@ -66,6 +67,8 @@ services:
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./.local/metrics-api-token:/run/secrets/memory-api-metrics-token:ro
+      - ./.local/metrics-worker-token:/run/secrets/memory-worker-metrics-token:ro
       - prometheus_data:/prometheus
     ports:
       - "127.0.0.1:9090:9090"

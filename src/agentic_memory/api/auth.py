@@ -47,6 +47,11 @@ def authenticated_tenant(
         headers={"WWW-Authenticate": "Bearer"},
     )
     configured_gateway_key = os.getenv("MEMORY_GATEWAY_KEY", "").strip()
+    if configured_gateway_key and len(configured_gateway_key) < 32:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Memory gateway authentication needs a 32-character or longer key",
+        )
     if configured_gateway_key and gateway_key and hmac.compare_digest(gateway_key, configured_gateway_key):
         if not routed_tenant or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", routed_tenant):
             raise HTTPException(status_code=400, detail="A valid X-Tenant-ID is required for gateway requests")

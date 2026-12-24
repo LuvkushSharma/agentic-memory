@@ -32,12 +32,13 @@ def test_protected_routes_reject_missing_and_invalid_bearer_keys(
 def test_platform_gateway_can_route_only_with_shared_gateway_key(
     client: TestClient, monkeypatch
 ) -> None:
-    monkeypatch.setenv("MEMORY_GATEWAY_KEY", "test-shared-gateway-secret")
+    gateway_key = "test-shared-gateway-secret-at-least-32-characters"
+    monkeypatch.setenv("MEMORY_GATEWAY_KEY", gateway_key)
     payload = {"scope": {"user_id": "user-1"}, "query": "private"}
     accepted = client.post(
         "/v1/memories/search",
         json=payload,
-        headers={"X-Memory-Gateway-Key": "test-shared-gateway-secret", "X-Tenant-ID": "signup_tenant-123"},
+        headers={"X-Memory-Gateway-Key": gateway_key, "X-Tenant-ID": "signup_tenant-123"},
     )
     rejected = client.post(
         "/v1/memories/search",
@@ -47,7 +48,7 @@ def test_platform_gateway_can_route_only_with_shared_gateway_key(
     malformed = client.post(
         "/v1/memories/search",
         json=payload,
-        headers={"X-Memory-Gateway-Key": "test-shared-gateway-secret", "X-Tenant-ID": "../demo"},
+        headers={"X-Memory-Gateway-Key": gateway_key, "X-Tenant-ID": "../demo"},
     )
     assert accepted.status_code == 200
     assert rejected.status_code == 401

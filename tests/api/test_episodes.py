@@ -309,6 +309,8 @@ def test_data_api_rate_limit_returns_retry_after(
 
     reset_rate_limits()
     monkeypatch.setenv("MEMORY_RATE_LIMIT_PER_MINUTE", "1")
+    metrics_token = "test-metrics-token-at-least-32-characters-long"
+    monkeypatch.setenv("MEMORY_METRICS_TOKEN", metrics_token)
     try:
         first = client.get("/v1/operations/missing")
         second = client.get("/v1/operations/missing")
@@ -318,7 +320,9 @@ def test_data_api_rate_limit_returns_retry_after(
     assert first.status_code == 404
     assert second.status_code == 429
     assert int(second.headers["Retry-After"]) >= 1
-    assert 'status="429"' in client.get("/metrics").text
+    assert 'status="429"' in client.get(
+        "/metrics", headers={"Authorization": f"Bearer {metrics_token}"}
+    ).text
 
 
 def test_readiness_returns_service_unavailable_when_database_fails(

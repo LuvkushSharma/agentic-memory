@@ -8,9 +8,15 @@ rule_files:
 scrape_configs:
   - job_name: agentic-memory-api
     metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/memory-api-metrics-token
     static_configs:
       - targets: [api:8000]
 
   - job_name: agentic-memory-worker
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/memory-worker-metrics-token
     static_configs:
       - targets: [worker:8003]
