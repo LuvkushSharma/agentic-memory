@@ -5,11 +5,12 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import case, func, literal, or_, select, text
+from sqlalchemy import case, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from agentic_memory.api.schemas.memories import MemoryScope, MemoryType
 from agentic_memory.models import Memory, MemoryEmbedding
+from agentic_memory.memory.vector_store import get_vector_store_provider, query_vectors
 
 RRF_CONSTANT = 60
 
@@ -91,30 +92,42 @@ def semantic_search(
     memory_types: list[MemoryType] | None,
     limit: int,
 ) -> list[SearchHit]:
+    if get_vector_store_provider() == "pinecone":
+        matches = query_vectors(
+            tenant_id=tenant_id,
+            vector=query_vector,
+            model=model,
+            scope=scope,
+            memory_types=memory_types,
+            limit=limit,
+        )
+        if not matches:
+            return []
+        ids = [memory_id for memory_id, _score in matches]
+        rows = session.execute(
+            select(Memory)
+            .join(MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id)
+            .where(
+                *_filters(scope, tenant_id, memory_types),
+                Memory.id.in_(ids),
+                MemoryEmbedding.tenant_id == tenant_id,
+                MemoryEmbedding.model == model,
+                MemoryEmbedding.dimensions == len(query_vector),
+            )
+        ).scalars().all()
+        memories = {memory.id: memory for memory in rows}
+        return [
+            SearchHit(memory=memories[memory_id], score=score)
+            for memory_id, score in matches
+            if memory_id in memories
+        ]
+
     filters = [
         *_filters(scope, tenant_id, memory_types),
         MemoryEmbedding.tenant_id == tenant_id,
         MemoryEmbedding.model == model,
         MemoryEmbedding.dimensions == len(query_vector),
     ]
-    if session.get_bind().dialect.name == "postgresql":
-        # pgvector 0.8+ can continue scanning after tenant/type filters so
-        # approximate search returns enough authorized candidates.
-        session.execute(text("SET LOCAL hnsw.ef_search = 200"))
-        session.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
-        distance = MemoryEmbedding.embedding.cosine_distance(query_vector)
-        rows = session.execute(
-            select(Memory, distance.label("distance"))
-            .join(MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id)
-            .where(*filters)
-            .order_by(distance.asc())
-            .limit(limit)
-        ).all()
-        return [
-            SearchHit(memory=memory, score=1.0 - float(distance_value))
-            for memory, distance_value in rows
-        ]
-
     rows = session.execute(
         select(Memory, MemoryEmbedding.embedding)
         .join(MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id)
@@ -123,6 +136,7 @@ def semantic_search(
     ranked = [
         SearchHit(memory=memory, score=_cosine_similarity(query_vector, vector))
         for memory, vector in rows
+        if vector is not None
     ]
     ranked.sort(key=lambda hit: (hit.score, hit.memory.created_at), reverse=True)
     return ranked[:limit]

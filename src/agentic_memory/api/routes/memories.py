@@ -21,6 +21,12 @@ from agentic_memory.memory.retrieval import (
     reciprocal_rank_fusion,
     semantic_search,
 )
+from agentic_memory.memory.vector_store import (
+    delete_vectors,
+    get_vector_store_provider,
+    metadata_for_memory,
+    upsert_vectors,
+)
 from agentic_memory.models import Episode, Memory, MemoryEmbedding
 
 router = APIRouter(prefix="/v1/memories", tags=["memories"])
@@ -122,10 +128,22 @@ def create_memory(
                 tenant_id=tenant_id,
                 model=embedding_provider.model,
                 dimensions=embedding_provider.dimensions,
-                embedding=vector,
+                embedding=vector if get_vector_store_provider() == "local" else None,
             ),
         ]
     )
+    if get_vector_store_provider() == "pinecone":
+        try:
+            upsert_vectors(
+                tenant_id=tenant_id,
+                records=[{"id": memory.id, "metadata": metadata_for_memory(memory, embedding_provider.model)}],
+                vectors=[vector],
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Memory vector store is temporarily unavailable",
+            ) from exc
     try:
         session.commit()
         session.refresh(memory)
@@ -226,6 +244,13 @@ def delete_memory(
     )
     if memory is None:
         raise HTTPException(status_code=404, detail="Memory not found")
+    try:
+        delete_vectors(tenant_id=tenant_id, memory_ids=[memory_id])
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Memory vector store is temporarily unavailable",
+        ) from exc
     session.delete(memory)
     session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

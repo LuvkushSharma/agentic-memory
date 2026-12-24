@@ -13,7 +13,6 @@ from sqlalchemy import (
     Text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from pgvector.sqlalchemy import Vector
 
 
 def utc_now() -> datetime:
@@ -147,9 +146,9 @@ class MemoryEmbedding(Base):
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     dimensions: Mapped[int] = mapped_column(nullable=False)
-    embedding: Mapped[list[float]] = mapped_column(
-        Vector(768).with_variant(JSON, "sqlite"), nullable=False
-    )
+    # Local development keeps vectors as JSON; Pinecone is authoritative in
+    # hosted deployments, where this column is intentionally NULL.
+    embedding: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )

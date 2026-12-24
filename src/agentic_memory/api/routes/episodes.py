@@ -21,6 +21,7 @@ from agentic_memory.api.schemas.memories import MemoryScope
 from agentic_memory.database import get_db_session
 from agentic_memory.config import get_episode_retention_days
 from agentic_memory.models import Episode, Memory, Operation
+from agentic_memory.memory.vector_store import delete_vectors
 
 router = APIRouter(prefix="/v1", tags=["episodes"])
 
@@ -313,6 +314,14 @@ def delete_episode(
     episode = session.scalar(select(Episode).where(Episode.id == episode_id, *filters))
     if episode is None:
         raise HTTPException(status_code=404, detail="Episode not found")
+    memory_ids = list(session.scalars(select(Memory.id).where(Memory.episode_id == episode.id)))
+    try:
+        delete_vectors(tenant_id=tenant_id, memory_ids=memory_ids)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Memory vector store is temporarily unavailable",
+        ) from exc
     session.execute(delete(Memory).where(Memory.episode_id == episode.id))
     session.delete(episode)
     session.commit()

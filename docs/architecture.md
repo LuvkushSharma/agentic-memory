@@ -31,13 +31,13 @@ The design keeps source events and reusable memories distinct. This allows the s
 | --- | --- | --- |
 | Runtime and API | Python 3.12+ with FastAPI; REST/JSON under `/v1` | Typed request/response models and generated OpenAPI docs provide a clear integration contract. |
 | Local development | SQLite through SQLAlchemy | The service can run locally without a database server. This is a development adapter, not the production deployment target. |
-| Deployed storage | PostgreSQL with `pgvector` | Keeps structured records, metadata, provenance, and embeddings together. `pgvector` supports exact and approximate vector search inside PostgreSQL. |
+| Deployed storage | PostgreSQL plus Pinecone | Keeps structured records, metadata, provenance, and the durable worker queue. Pinecone provides hosted semantic vector search separately. |
 | ORM and migrations | SQLAlchemy 2.x and Alembic | Relational mapping and explicit schema migrations keep database changes reviewable. |
 | Durable types | `episodic`, `semantic`, `procedural` | Covers events, reusable facts/preferences, and reusable methods. Working context stays in the agent runtime. |
 | Source records | Store episodes separately from derived memories and link them by ID | Preserves event context and provenance without treating every transcript turn as a durable fact. |
 | Retrieval | Apply tenant, scope, lifecycle, and validity-time filters; rank by lexical terms and/or vector cosine similarity; combine hybrid results with reciprocal-rank fusion | Exact wording and related meaning are different signals. Applying access and validity filters before returning results protects scope and hides expired/superseded memories. |
 | Extraction | Provider-neutral `MemoryExtractor` interface | Model choice can change without changing the API or stored memory contract. |
-| Embeddings | Provider-neutral `EmbeddingProvider` interface; Google Gemini `gemini-embedding-001` is the first adapter; use 768 dimensions and record model/dimensions for every vector | 768 dimensions fit pgvector's HNSW indexing limit; fixed dimensions avoid comparing incompatible vector sizes. A model change requires a full re-embedding operation. |
+| Embeddings | Provider-neutral `EmbeddingProvider` interface; Google Gemini `gemini-embedding-001` is the first adapter; use 768 dimensions and record model/dimensions for every vector | The Pinecone index dimension must match the embedding model; fixed dimensions avoid comparing incompatible vector sizes. A model change requires a full re-embedding operation. |
 | Async work | PostgreSQL-backed job/outbox table and a separate worker; no Kafka in v1 | Extraction can be slow, while a durable database job avoids an extra broker and can be scaled independently from the API. |
 | Authentication | High-entropy bearer API keys map callers to a tenant; only a hash and lookup prefix are stored | Prevents callers from selecting another tenant by changing request data. Keys are provisioned/revoked through an operator CLI and tenant identity comes from the credential. |
 | Extraction model configuration | Operator-managed tenant profiles select a provider/model and reference an operator-provisioned worker environment secret; no profile falls back to local process configuration | Applications can use different extraction models by authenticated tenant. Credential material stays outside the database; use a managed secret manager before public multi-customer operation. |
@@ -46,11 +46,11 @@ The API now authenticates all data routes with tenant-scoped bearer keys. Health
 
 For the current single-deployment implementation, operators provision secrets into the worker environment using `TENANT_GEMINI_*` or `TENANT_OPENROUTER_*` names, then associate the variable name with the profile through `set-llm-profile`. Delete a profile with `delete-llm-profile`. Environment references keep this first implementation simple and avoid plaintext keys in database rows, but they are not a managed secret service. Before multi-customer public use, replace the resolver with a cloud secret manager, restrict who can create profiles, audit rotations, and validate that worker replicas receive secret updates. The authenticated tenant ID—not a caller-chosen actor ID—selects the profile.
 
-The embedding model is configured independently from the extraction LLM. `GEMINI_API_KEY` is currently used to embed memory text at write time and the query at semantic-search time. Stored vectors live in `memory_embeddings`, with their model and dimension recorded. PostgreSQL uses pgvector cosine distance and an HNSW index; deployment databases must have the pgvector extension version 0.8 or newer available to the migration role. SQLite uses JSON vectors and in-process cosine ranking for local development only. The API defaults to hybrid search, combining lexical and semantic rankings with reciprocal-rank fusion (RRF), which does not assume that term counts and cosine similarity share a score scale. A lexical-only mode remains available for exact terms and does not make a query embedding call.
+The embedding model is configured independently from the extraction LLM. `GEMINI_API_KEY` is currently used to embed memory text at write time and the query at semantic-search time. Hosted vectors live in Pinecone under a tenant-specific namespace; SQL stores each vector record's model and dimension for reconciliation. Pinecone performs cosine search. SQLite uses JSON vectors and in-process cosine ranking for local development only. The API defaults to hybrid search, combining lexical and semantic rankings with reciprocal-rank fusion (RRF), which does not assume that term counts and cosine similarity share a score scale. A lexical-only mode remains available for exact terms and does not make a query embedding call.
 
 Embedding generation sends memory text and semantic/hybrid queries to Google. Check provider data-use terms before embedding private data. Langfuse metadata contains only embedding model, task, dimensions, and text/vector counts.
 
-Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [pgvector](https://github.com/pgvector/pgvector), [pgvector's SQLAlchemy adapter](https://github.com/pgvector/pgvector-python), [Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html), [Gemini API key setup](https://ai.google.dev/gemini-api/docs/get-started), [Gemini structured output](https://ai.google.dev/gemini-api/docs/structured-output), [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing), [OpenRouter authentication](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request), [OpenRouter free models and limits](https://openrouter.ai/collections/free-models), and [OWASP secrets management guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
+Official references: [FastAPI type hints and validation](https://fastapi.tiangolo.com/python-types/), [FastAPI request models and OpenAPI docs](https://fastapi.tiangolo.com/tutorial/body/), [Pinecone vector upsert API](https://docs.pinecone.io/reference/api/2026-10/data-plane/upsert), [Pinecone multitenancy](https://docs.pinecone.io/guides/data/implement-multitenancy), [Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings), [SQLAlchemy PostgreSQL support](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html), [Gemini API key setup](https://ai.google.dev/gemini-api/docs/get-started), [Gemini structured output](https://ai.google.dev/gemini-api/docs/structured-output), [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing), [OpenRouter authentication](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request), [OpenRouter free models and limits](https://openrouter.ai/collections/free-models), and [OWASP secrets management guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
 
 ## 4. Memory taxonomy and record model
 
@@ -81,7 +81,8 @@ flowchart TB
     Client[Agent application]
     API[FastAPI REST API]
     Auth[Tenant authentication]
-    DB[(PostgreSQL + pgvector)]
+    DB[(PostgreSQL)]
+    Pinecone[(Pinecone vector index)]
     Jobs[Outbox / operation queue]
     Worker[Extraction worker]
     Extractor[MemoryExtractor adapter]
@@ -96,15 +97,17 @@ flowchart TB
     Worker -->|claim and update operation| DB
     Worker --> Extractor
     Worker --> Embedder
-    Worker -->|source-linked memories + embeddings| DB
+    Worker -->|source-linked memories| DB
+    Worker -->|tenant namespace vector upsert| Pinecone
     API -->|query embedding| Embedder
     API --> Retriever
-    Retriever --> DB
+    Retriever -->|semantic nearest neighbors| Pinecone
+    Retriever -->|hydrate and recheck scope| DB
     Retriever -->|ranked memories + provenance| API
     API --> Client
 ```
 
-The local SQLite adapter is used for the initial persistence milestone. PostgreSQL is the deployment target; vector search and the durable worker queue are enabled there. API schemas and domain rules remain database-independent.
+SQLite is the local development adapter. Hosted deployments use PostgreSQL for durable structured records and the worker queue, and Pinecone for semantic vectors. API schemas and domain rules remain database-independent.
 
 ## 6. Request and data flows
 
@@ -127,8 +130,8 @@ An application may create a reviewed/explicit memory directly. The API validates
 
 1. The caller submits a query, at least one user/agent/session scope value, optional memory types, and a bounded result limit.
 2. The service authenticates the tenant and applies tenant/scope, lifecycle, validity-time, and memory-type filters.
-3. `mode=lexical` ranks by matching terms; `mode=semantic` embeds the query and ranks stored vectors by cosine similarity; `mode=hybrid` combines both rankings with RRF. Search results include the chosen mode and ranking score.
-4. PostgreSQL uses pgvector's HNSW index with iterative scans and tenant predicates; SQLite computes cosine similarity in process for small local datasets.
+3. `mode=lexical` ranks by matching terms; `mode=semantic` embeds the query and asks Pinecone for cosine nearest neighbors; `mode=hybrid` combines those results with SQL lexical rankings using RRF. Search results include the chosen mode and ranking score.
+4. Pinecone uses a tenant-specific namespace for semantic queries; matching IDs are hydrated from SQL and all tenant, scope, status, and validity filters are rechecked before returning results. SQLite computes cosine similarity in process for small local datasets.
 5. The calling agent decides how to place the returned memories into its prompt.
 
 The service does not automatically inject results into an LLM prompt. Keeping this decision with the caller makes the API usable by different runtimes.
@@ -172,7 +175,7 @@ The current endpoints validate request/response schemas through generated OpenAP
 
 `POST /v1/episodes` accepts an optional `Idempotency-Key` header (1–128 characters). The service stores a request fingerprint and enforces uniqueness within the authenticated tenant. Repeating the same key and payload returns the original episode/operation; reusing the key with different content returns `409 Conflict`. Callers should keep a key stable across retries of one logical submission and generate a new key for a new event.
 
-`MEMORY_EPISODE_RETENTION_DAYS` sets a default episode expiry from ingestion time when the caller does not provide `expires_at`; the default `0` disables automatic expiry. Run `python -m agentic_memory.admin purge-expired-episodes` on a schedule to permanently delete expired episodes, their derived memories and embeddings, and their extraction operations. `DELETE /v1/episodes/{episode_id}` performs the same linked-data deletion immediately and requires at least one matching user, agent, or session scope value. Directly created memories without a source episode are unaffected. Configure a backup/restore and deletion policy before enabling short retention windows.
+`MEMORY_EPISODE_RETENTION_DAYS` sets a default episode expiry from ingestion time when the caller does not provide `expires_at`; the default `0` disables automatic expiry. Run `python -m agentic_memory.admin purge-expired-episodes` on a schedule to permanently delete expired episodes, their derived memories and linked memories, and their extraction operations. `DELETE /v1/episodes/{episode_id}` performs the same linked-data deletion immediately and requires at least one matching user, agent, or session scope value. Directly created memories without a source episode are unaffected. Configure a backup/restore and deletion policy before enabling short retention windows.
 
 `GET /v1/operations` lists only the authenticated tenant's operations using keyset pagination with `limit` and `next_cursor`. `DELETE /v1/operations/{operation_id}` atomically changes a pending operation to `cancelled`; it returns `409` after a worker has claimed the operation because an in-flight model request cannot be stopped safely.
 
@@ -184,10 +187,10 @@ The API applies a sliding-window limit to `/v1/` routes using `MEMORY_RATE_LIMIT
 2. **Memory API:** typed create/get/delete, scoped filters, and lexical search. Complete.
 3. **Episode ingestion:** source event persistence, durable operation records, and a separate worker. Complete for single-service deployment; lease recovery and bounded retries are implemented.
 4. **Extraction:** pluggable Gemini/OpenRouter model adapters, schema validation, candidate deduplication, provenance, and a synthetic regression eval set are implemented. Confidence policy, cross-episode deduplication, and supersession remain.
-5. **Semantic retrieval:** Gemini embedding adapter, versioned vector persistence, pgvector/HNSW cosine retrieval, SQLite development fallback, lexical/semantic/hybrid modes, RRF fusion, backfill command, and retrieval evaluation are implemented. Tenant-specific embedding profiles and zero-downtime model migrations remain.
+5. **Semantic retrieval:** Gemini embedding adapter, versioned vector persistence, Pinecone cosine retrieval, SQLite development fallback, lexical/semantic/hybrid modes, RRF fusion, backfill command, and retrieval evaluation are implemented. Tenant-specific embedding profiles and zero-downtime model migrations remain.
 6. **Deployment readiness:** hashed tenant API-key authentication, scoped data access, worker lease/retry recovery, optional privacy-conscious Langfuse traces, tenant provider profiles, episode idempotency and retention cleanup, cursor-paginated operation listing, pending-operation cancellation, process-local API limits, structured metrics/alerts, and Docker Compose deployment reference are implemented. Shared rate limits for multiple replicas, tenant lifecycle administration, managed secrets/TLS, backup/restore, alert delivery, and production deployment validation remain.
 
-The service implements tenant-scoped API keys and operator-managed extraction profiles, direct memory CRUD, asynchronous episode extraction, leased/retrying worker operations, lexical/vector/hybrid search, optional Langfuse tracing, episode retention/deletion, request idempotency, cursor-paginated operation listing, pending-operation cancellation, and process-local API rate limits. New memories receive vectors at write time and the worker stores extracted memories and vectors in one transaction. A batched operator command backfills old memories or refreshes vectors after a model change. PostgreSQL uses pgvector/HNSW; local SQLite calculates cosine similarity in Python and is intended only for small development datasets. Prometheus metrics, a provisioned Grafana dashboard, and baseline Prometheus alert rules are included in the local Compose stack. This is still a deployment reference, not a production-ready hosted service: managed secrets, customer credential management, shared rate limits, TLS ingress, backup/restore, alert delivery, and load/security validation remain open.
+The service implements tenant-scoped API keys and operator-managed extraction profiles, direct memory CRUD, asynchronous episode extraction, leased/retrying worker operations, lexical/vector/hybrid search, optional Langfuse tracing, episode retention/deletion, request idempotency, cursor-paginated operation listing, pending-operation cancellation, and process-local API rate limits. New memories receive vectors at write time; Pinecone upserts are idempotent and the SQL store records vector model/dimension metadata. The worker can retry a Pinecone upsert after a crash. A batched operator command backfills old memories or refreshes vectors after a model change. Pinecone stores hosted vectors; local SQLite calculates cosine similarity in Python and is intended only for small development datasets. Prometheus metrics, a provisioned Grafana dashboard, and baseline Prometheus alert rules are included in the local Compose stack. This is still a deployment reference, not a production-ready hosted service: managed secrets, customer credential management, shared rate limits, TLS ingress, backup/restore, alert delivery, and load/security validation remain open.
 
 ## 10. Research notes
 

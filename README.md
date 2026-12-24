@@ -32,21 +32,23 @@ The service is designed to be consumed by independent applications, including a 
 
 ### Current status
 
-The service has a FastAPI API, a background extraction worker, tenant-scoped storage, and lexical, semantic, and hybrid retrieval. It uses SQLite for local learning and PostgreSQL with pgvector for a hosted database. Metrics and a local Grafana dashboard are included. The hosted free-tier setup is still being evaluated; the current separate API/worker design does not fit every free host.
+The service has a FastAPI API, a background extraction worker, tenant-scoped storage, and lexical, semantic, and hybrid retrieval. It uses SQLite for local development, PostgreSQL for durable structured records, and Pinecone for hosted semantic vector search. Metrics and a local Grafana dashboard are included.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
     App[Agent or application] -->|1. Send an event| API[FastAPI API]
-    API -->|2. Save event and work ticket| DB[(One database<br/>Episodes · Operations · Memories · Vectors)]
+    API -->|2. Save event and work ticket| DB[(PostgreSQL<br/>Episodes · Operations · Memories)]
     DB -->|3. Worker claims pending ticket| Worker[Background worker]
     Worker -->|4. Event text| LLM[Extraction model\nGemini or OpenRouter]
     LLM -->|5. Typed memory candidates| Worker
     Worker -->|6. Candidate text| Embed[Embedding model\nGemini Embedding]
     Embed -->|7. 768-number vectors| Worker
-    Worker -->|8. Save memories, source links, vectors| DB
+    Worker -->|8. Save memories and source links| DB
+    Worker -->|Upsert vectors| Pinecone[(Pinecone index)]
     App -->|9. Ask for relevant memories| API
+    API -->|Query Pinecone + SQL lexical search| Pinecone
     API -->|10. Search and return ranked results| App
 
     classDef person fill:#e8f1ff,stroke:#3266a8,color:#12243a
@@ -56,10 +58,10 @@ flowchart TB
     class App person
     class API,Worker service
     class LLM,Embed model
-    class DB storage
+    class DB,Pinecone storage
 ```
 
-**How to read this:** the API quickly saves the original event and a “please process this” ticket. The worker does the slower model work in the background. The vector is stored beside the memory in the same database. When an agent searches later, it gets relevant memories back through the API.
+**How to read this:** the API quickly saves the original event and a “please process this” ticket. The worker does the slower model work in the background. The memory record and source link stay in PostgreSQL. In hosted mode, Pinecone stores semantic vectors in a namespace derived from the authenticated tenant; local development stores vectors as JSON in SQLite. When an agent searches later, results are hydrated from PostgreSQL and returned through the API.
 
 The complete design, data lifecycle, API contract, and implementation decisions are in the [High-Level Design](docs/architecture.md).
 
@@ -75,14 +77,14 @@ flowchart LR
         LLM --> M[Useful memory text]
         M --> EM[Embedding model]
         EM --> V[Vector: a list of 768 numbers]
-        M --> STORE[(PostgreSQL<br/>Memory row plus vector row)]
-        V --> STORE
+        M --> STORE[(PostgreSQL<br/>Memory row and provenance)]
+        V --> PC[(Pinecone vector index)]
     end
     subgraph Find[Find a memory later]
         ASK[New question] --> API2[Search API]
         API2 -->|question text| EM2[Embedding model]
         EM2 -->|question vector| COS[Cosine similarity]
-        STORE -->|saved vectors| COS
+        PC -->|saved vectors| COS
         API2 -->|exact words| KEY[Keyword search]
         COS --> MERGE[Combine rankings]
         KEY --> MERGE
@@ -95,7 +97,7 @@ flowchart LR
     class E,ASK,HIT input
     class API1,API2,W,COS,KEY,MERGE process
     class LLM,EM,EM2 model
-    class Q,M,V,STORE data
+    class Q,M,V,STORE,PC data
 ```
 
 ## Memory model
@@ -110,10 +112,10 @@ These are the service's three long-term memory types. “Fact-based” and “pr
 
 ## Is this a vector database?
 
-There is no separate Pinecone, Qdrant, or Weaviate service. We store normal episode and memory rows in a database, and each memory has a related vector row in `memory_embeddings`.
+Hosted semantic vectors live in Pinecone; episode, memory, account-key, and operation records remain in the relational database. This split keeps the SQL store authoritative for content and provenance while Pinecone handles nearest-neighbor retrieval.
 
-- **Locally:** SQLite stores each vector as JSON, and Python calculates cosine similarity over the matching rows. This is simple and good for a small development dataset.
-- **With PostgreSQL:** the `pgvector` extension stores vectors as a 768-dimensional column and provides cosine search and an HNSW index. So PostgreSQL is our database, with vector-search capability added by pgvector.
+- **Locally:** SQLite stores vectors as JSON and Python computes cosine similarity for small development datasets.
+- **On Render:** configure `MEMORY_VECTOR_STORE=pinecone`, `PINECONE_API_KEY`, and `PINECONE_INDEX_HOST`. Create a dense cosine index with the same dimension as `MEMORY_EMBEDDING_DIMENSIONS` (currently 768). Each tenant is routed to its own hashed Pinecone namespace; the API then rechecks scope and lifecycle filters against SQL before returning any result.
 
 The embedding model converts each saved memory into 768 numbers. Search converts the question into another 768-number vector. Cosine similarity compares the direction of those two vectors: closer directions usually mean more related text. Semantic search uses that comparison; hybrid search combines it with keyword matches.
 
@@ -124,7 +126,7 @@ The embedding model converts each saved memory into 768 numbers. Search converts
 - Python 3.12 or newer
 - `pip`
 
-The project uses SQLite for local development. PostgreSQL with `pgvector` is the target for deployed environments. Install the optional driver with `python -m pip install -e '.[postgres]'` when using PostgreSQL.
+The project uses SQLite for local development. PostgreSQL is the target for deployed relational records, and Pinecone is the hosted vector store. Install the optional driver with `python -m pip install -e '.[postgres]'` when using PostgreSQL.
 
 ### Install and run
 
@@ -144,7 +146,7 @@ Apply the database schema:
 alembic upgrade head
 ```
 
-If this database already contains memories created before semantic search was added, generate their vectors after upgrading:
+After switching a deployment from pgvector to Pinecone, the migration keeps memory records but drops old vector rows. Generate vectors in the selected store after upgrading:
 
 ```bash
 python -m agentic_memory.admin backfill-embeddings
@@ -250,9 +252,7 @@ To start the local stack, add long random values for `GRAFANA_ADMIN_PASSWORD`, `
 
 The deployment goal is a small learning/demo service on Render or a similar host. EC2 and Kubernetes are out of scope.
 
-As of December 2026, Render's free web services sleep after 15 idle minutes and their local filesystem is temporary, so SQLite files would not be durable there. Render's free Postgres expires after 30 days and does not include backups. Render's free instances do not include every service type, including the continuously running background-worker type used by this design. See [Render's current free-tier limits](https://render.com/docs/free) and [background-worker model](https://render.com/docs/background-workers).
-
-One candidate is a Render free web service with an external PostgreSQL database that supports pgvector. Neon currently offers a free Postgres plan and documents pgvector support ([plan details](https://neon.com/pricing), [pgvector setup](https://neon.com/docs/extensions/pgvector)). The current service has a separate worker, so it does not fit entirely on Render's free tier as-is. For a free demo we may add an optional single-process mode that runs the worker alongside the web app; that means extraction pauses while the free web service sleeps. We have not deployed or selected a host yet. Keep API and worker separate during local development so we can learn and validate the real service design first.
+Render can host the API and a PostgreSQL database, while Pinecone hosts semantic vectors. Render's free Postgres is limited to 1 GB and expires after 30 days; a continuously running Render background worker has no free compute plan. For a longer-lived free prototype, Atlas M0 is one possible relational store (512 MB hard cap), but using MongoDB here would require a Mongo persistence adapter because this service currently uses SQLAlchemy. See [Render's free-tier limits](https://render.com/docs/free) and [background-worker model](https://render.com/docs/background-workers).
 
 ## Configuration
 
@@ -314,9 +314,9 @@ python -m evals.run_memory_retrieval --confirm-model-calls
 
 This sends only synthetic queries and memories to the configured Google embedding model. Reports are written under ignored `.local/evaluations/`.
 
-## Local PostgreSQL and pgvector reference
+## Local PostgreSQL and Pinecone reference
 
-The optional Compose setup runs pgvector/PostgreSQL, a one-shot migration, the API, and one worker in separate containers. It is useful for exercising the PostgreSQL path locally. It is not our free-hosting plan; the target is a small Render or similar demo, with no EC2 or Kubernetes deployment.
+The optional Compose setup runs PostgreSQL, a one-shot migration, the API, and one worker in separate containers. Set `MEMORY_VECTOR_STORE=pinecone` and the Pinecone credentials to exercise hosted vector search; local mode can be used without Pinecone. On Render, use a managed PostgreSQL database for durable episodes, memories, API keys, and operation queue records, plus the Pinecone index for vectors. The API and worker must share the same `DATABASE_URL` and Pinecone settings.
 
 ```bash
 cp -n .env.example .env

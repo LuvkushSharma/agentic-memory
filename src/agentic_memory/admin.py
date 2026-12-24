@@ -15,6 +15,12 @@ from agentic_memory.memory.embeddings import (
     get_embedding_provider,
 )
 from agentic_memory.models import APIKey, Episode, Memory, MemoryEmbedding, TenantLLMProfile
+from agentic_memory.memory.vector_store import (
+    delete_vectors,
+    get_vector_store_provider,
+    metadata_for_memory,
+    upsert_vectors,
+)
 
 
 def backfill_embeddings(
@@ -43,6 +49,26 @@ def backfill_embeddings(
         vectors = provider.embed_documents([content for _memory_id, content in rows])
         if len(vectors) != len(rows):
             raise RuntimeError("Embedding provider returned an unexpected result count")
+        pinecone = get_vector_store_provider() == "pinecone"
+        if pinecone:
+            with SessionFactory() as session:
+                memories = {memory.id: memory for memory in session.scalars(
+                    select(Memory).where(Memory.id.in_([memory_id for memory_id, _ in rows]))
+                )}
+            grouped: dict[str, list[tuple[Memory, list[float]]]] = {}
+            for (memory_id, _content), vector in zip(rows, vectors, strict=True):
+                memory = memories.get(memory_id)
+                if memory is not None:
+                    grouped.setdefault(memory.tenant_id, []).append((memory, vector))
+            for tenant_id, items in grouped.items():
+                upsert_vectors(
+                    tenant_id=tenant_id,
+                    records=[
+                        {"id": memory.id, "metadata": metadata_for_memory(memory, provider.model)}
+                        for memory, _vector in items
+                    ],
+                    vectors=[vector for _memory, vector in items],
+                )
         updated_in_batch = 0
         with SessionFactory.begin() as session:
             for (memory_id, _content), vector in zip(rows, vectors, strict=True):
@@ -56,13 +82,13 @@ def backfill_embeddings(
                         tenant_id=memory.tenant_id,
                         model=provider.model,
                         dimensions=provider.dimensions,
-                        embedding=vector,
+                        embedding=None if pinecone else vector,
                     )
                     session.add(embedding)
                 else:
                     embedding.model = provider.model
                     embedding.dimensions = provider.dimensions
-                    embedding.embedding = vector
+                    embedding.embedding = None if pinecone else vector
                 updated_in_batch += 1
         updated_count += updated_in_batch
 
@@ -89,6 +115,15 @@ def purge_expired_episodes(
             )
         if not episode_ids:
             return removed
+        with session_factory() as session:
+            memories = session.execute(
+                select(Memory.id, Memory.tenant_id).where(Memory.episode_id.in_(episode_ids))
+            ).all()
+        by_tenant: dict[str, list[str]] = {}
+        for memory_id, tenant_id in memories:
+            by_tenant.setdefault(tenant_id, []).append(memory_id)
+        for tenant_id, memory_ids in by_tenant.items():
+            delete_vectors(tenant_id=tenant_id, memory_ids=memory_ids)
         with session_factory.begin() as session:
             session.execute(delete(Memory).where(Memory.episode_id.in_(episode_ids)))
             result = session.execute(delete(Episode).where(Episode.id.in_(episode_ids)))

@@ -17,6 +17,11 @@ from agentic_memory.config import get_tenant_llm_settings
 from agentic_memory.database import SessionFactory
 from agentic_memory.memory.extraction import MemoryExtractor
 from agentic_memory.memory.embeddings import EmbeddingProvider, close_embedding_provider, get_embedding_provider
+from agentic_memory.memory.vector_store import (
+    get_vector_store_provider,
+    metadata_for_memory,
+    upsert_vectors,
+)
 from agentic_memory.models import Episode, Memory, MemoryEmbedding, Operation, TenantLLMProfile
 from agentic_memory.observability import flush_traces, observation
 from agentic_memory.metrics import (
@@ -57,6 +62,17 @@ def _claim_next_operation() -> str | None:
     """Atomically claim ready work or reclaim work whose worker lease expired."""
     now = datetime.now(timezone.utc)
     lease_expires_at = now + timedelta(seconds=LEASE_DURATION_SECONDS)
+    pinecone = get_vector_store_provider() == "pinecone"
+    if pinecone:
+        upsert_vectors(
+            tenant_id=episode_copy.tenant_id,
+            records=[
+                {"id": memory.id, "metadata": metadata_for_memory(memory, embedding_provider.model)}
+                for memory in memories
+            ],
+            vectors=memory_vectors,
+        )
+
     with SessionFactory.begin() as session:
         # A worker can die repeatedly without reaching the normal exception
         # handler. Stop reclaiming once those crashed attempts use the budget.
@@ -179,7 +195,7 @@ def _process_operation(
                     tenant_id=memory.tenant_id,
                     model=embedding_provider.model,
                     dimensions=embedding_provider.dimensions,
-                    embedding=vector,
+                    embedding=None if pinecone else vector,
                 )
                 for memory, vector in zip(memories, memory_vectors, strict=True)
             ]
