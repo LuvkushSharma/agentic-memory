@@ -136,7 +136,7 @@ class MemoryEmbedding(Base):
 
     __tablename__ = "memory_embeddings"
     __table_args__ = (
-        CheckConstraint("dimensions = 768", name="ck_memory_embeddings_dimensions"),
+        CheckConstraint("dimensions IN (768, 1024)", name="ck_memory_embeddings_dimensions"),
         Index("ix_memory_embeddings_tenant", "tenant_id"),
     )
 

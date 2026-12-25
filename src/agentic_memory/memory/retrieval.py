@@ -59,19 +59,21 @@ def _cosine_similarity(left: list[float], right: list[float]) -> float:
 
 def semantic_search(
     repository: PersistenceRepository,
-    *, query_vector: list[float], model: str, scope: MemoryScope,
+    *, query: str, query_vector: list[float] | None, model: str, scope: MemoryScope,
     tenant_id: str, memory_types: list[MemoryType] | None, limit: int,
 ) -> list[SearchHit]:
     if get_vector_store_provider() == "pinecone":
-        matches = query_vectors(tenant_id=tenant_id, vector=query_vector, model=model, scope=scope, memory_types=memory_types, limit=limit)
+        matches = query_vectors(tenant_id=tenant_id, query=query, model=model, scope=scope, memory_types=memory_types, limit=limit)
         if not matches: return []
         ids = [memory_id for memory_id, _score in matches]
         rows = repository.find_many(Memory, {"tenant_id": tenant_id, "id": {"$in": ids}})
         memories = {memory.id: memory for memory in rows if _in_scope(memory, scope, tenant_id, memory_types)}
-        embeddings = repository.find_many(MemoryEmbedding, {"tenant_id": tenant_id, "memory_id": {"$in": ids}, "model": model, "dimensions": len(query_vector)})
+        embeddings = repository.find_many(MemoryEmbedding, {"tenant_id": tenant_id, "memory_id": {"$in": ids}, "model": model})
         valid_embedding_ids = {embedding.memory_id for embedding in embeddings}
         return [SearchHit(memory=memories[memory_id], score=score) for memory_id, score in matches if memory_id in memories and memory_id in valid_embedding_ids]
 
+    if query_vector is None:
+        return []
     records = repository.find_many(Memory, {"tenant_id": tenant_id}, sort=("created_at", -1), limit=MAX_LOCAL_CANDIDATES)
     memories = [memory for memory in records if _in_scope(memory, scope, tenant_id, memory_types)]
     if not memories: return []

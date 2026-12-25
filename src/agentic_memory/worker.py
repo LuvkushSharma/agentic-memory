@@ -16,9 +16,10 @@ from agentic_memory.memory.extraction import MemoryExtractor
 from agentic_memory.memory.embeddings import EmbeddingProvider, close_embedding_provider, get_embedding_provider
 from agentic_memory.memory.vector_store import (
     get_vector_store_provider,
+    get_embedding_identity,
     check_vector_store,
     metadata_for_memory,
-    upsert_vectors,
+    upsert_documents,
 )
 from agentic_memory.models import Episode, Memory, MemoryEmbedding, Operation, TenantLLMProfile
 from agentic_memory.observability import flush_traces, observation
@@ -73,7 +74,7 @@ def _claim_next_operation() -> str | None:
 def _process_operation(
     operation_id: str,
     extractor: MemoryExtractor,
-    embedding_provider: EmbeddingProvider,
+    embedding_provider: EmbeddingProvider | None,
 ) -> None:
     repository = _repository()
     operation = repository.get(Operation, operation_id)
@@ -98,12 +99,19 @@ def _process_operation(
     # do not keep database locks open.
     episode_copy = Episode(**episode_snapshot)
     candidates = extractor.extract(episode_copy)
-    vectors = embedding_provider.embed_documents([candidate.content for candidate in candidates])
-    if len(vectors) != len(candidates):
-        raise ValueError("Embedding provider returned an unexpected result count")
+    pinecone = get_vector_store_provider() == "pinecone"
+    if pinecone:
+        model, dimensions = get_embedding_identity()
+        vectors = [None] * len(candidates)
+    else:
+        assert embedding_provider is not None
+        model, dimensions = embedding_provider.model, embedding_provider.dimensions
+        vectors = embedding_provider.embed_documents([candidate.content for candidate in candidates])
+        if len(vectors) != len(candidates):
+            raise ValueError("Embedding provider returned an unexpected result count")
     seen: set[tuple[str, str]] = set()
     memories: list[Memory] = []
-    memory_vectors: list[list[float]] = []
+    memory_vectors: list[list[float] | None] = []
     for candidate, vector in zip(candidates, vectors, strict=True):
         identity = (candidate.memory_type, candidate.content.casefold())
         if identity in seen:
@@ -125,18 +133,16 @@ def _process_operation(
             )
         )
 
-    pinecone = get_vector_store_provider() == "pinecone"
     if pinecone and memories:
-        upsert_vectors(
+        upsert_documents(
             tenant_id=episode_copy.tenant_id,
             records=[
-                {"id": memory.id, "metadata": metadata_for_memory(memory, embedding_provider.model)}
+                {"id": memory.id, "content": memory.content, "metadata": metadata_for_memory(memory, model)}
                 for memory in memories
             ],
-            vectors=memory_vectors,
         )
 
-    embeddings = [MemoryEmbedding(memory_id=memory.id, tenant_id=memory.tenant_id, model=embedding_provider.model, dimensions=embedding_provider.dimensions, embedding=None if pinecone else vector) for memory, vector in zip(memories, memory_vectors, strict=True)]
+    embeddings = [MemoryEmbedding(memory_id=memory.id, tenant_id=memory.tenant_id, model=model, dimensions=dimensions, embedding=vector) for memory, vector in zip(memories, memory_vectors, strict=True)]
     repository.complete_operation(operation_id, memories, embeddings, datetime.now(timezone.utc))
 
 
@@ -155,7 +161,7 @@ def refresh_queue_metrics() -> None:
 
 
 def process_one_operation(
-    extractor: MemoryExtractor | None, embedding_provider: EmbeddingProvider
+    extractor: MemoryExtractor | None, embedding_provider: EmbeddingProvider | None
 ) -> bool:
     operation_id = _claim_next_operation()
     if operation_id is None:
@@ -235,14 +241,15 @@ def run_worker() -> None:
 
     metrics_server = make_server(metrics_host, metrics_port, protected_metrics)
     Thread(target=metrics_server.serve_forever, name="protected-worker-metrics", daemon=True).start()
-    embedding_provider = get_embedding_provider()
+    embedding_provider = None if get_vector_store_provider() == "pinecone" else get_embedding_provider()
     logger.info("Memory extraction worker started")
     try:
         while True:
             if not process_one_operation(None, embedding_provider):
                 time.sleep(POLL_INTERVAL_SECONDS)
     finally:
-        close_embedding_provider()
+        if embedding_provider is not None:
+            close_embedding_provider()
         flush_traces()
         close = getattr(repository, "close", None)
         if close is not None:

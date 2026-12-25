@@ -42,7 +42,8 @@ def validate_hosted_storage_configuration() -> None:
         raise RuntimeError("Hosted Agentic Memory requires MEMORY_VECTOR_STORE=pinecone")
     get_mongo_connection()
     get_pinecone_settings()
-    get_embedding_settings()
+    if get_vector_store_provider() != "pinecone":
+        get_embedding_settings()
     get_llm_settings()
 
 ProviderName = Literal["google", "openrouter"]

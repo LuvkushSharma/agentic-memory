@@ -44,7 +44,7 @@ flowchart TB
     Worker -->|4. Event text| LLM[Extraction model\nGemini or OpenRouter]
     LLM -->|5. Typed memory candidates| Worker
     Worker -->|6. Candidate text| Embed[Embedding model\nGemini Embedding]
-    Embed -->|7. 768-number vectors| Worker
+    Embed -->|7. local vectors or Pinecone integrated text| Worker
     Worker -->|8. Save memories and source links| DB
     Worker -->|Upsert vectors| Pinecone[(Pinecone index)]
     App -->|9. Ask for relevant memories| API
@@ -115,9 +115,9 @@ These are the service's three long-term memory types. “Fact-based” and “pr
 Hosted semantic vectors live in Pinecone; episode, memory, account-key, and operation records remain in MongoDB Atlas. MongoDB is authoritative for content and provenance while Pinecone handles nearest-neighbor retrieval.
 
 - **Locally:** SQLite stores vectors as JSON and Python computes cosine similarity for small development datasets.
-- **On Render:** configure `MEMORY_VECTOR_STORE=pinecone`, `PINECONE_API_KEY`, and `PINECONE_INDEX_HOST`. Create a dense cosine index with the same dimension as `MEMORY_EMBEDDING_DIMENSIONS` (currently 768). Each tenant is routed to its own hashed Pinecone namespace; the API then rechecks scope and lifecycle filters against SQL before returning any result.
+- **Hosted Pinecone:** configure `MEMORY_VECTOR_STORE=pinecone`, `PINECONE_API_KEY`, and `PINECONE_INDEX_HOST`. The Northstar Pinecone document index can store both knowledge and memory documents: Northstar knowledge keeps its namespace, while this service writes memory documents to a separate hashed tenant namespace. Memory uses the index's integrated `chunk_text` embedding, so it does not need a Gemini embedding key or another memory index. The API rechecks scope and lifecycle filters against MongoDB before returning results.
 
-The embedding model converts each saved memory into 768 numbers. Search converts the question into another 768-number vector. Cosine similarity compares the direction of those two vectors: closer directions usually mean more related text. Semantic search uses that comparison; hybrid search combines it with keyword matches.
+In local mode, Gemini converts memories and search text into 768-number vectors, and the service compares them with cosine similarity. In hosted Pinecone mode, Pinecone embeds the saved memory text and search query with the model configured on the `chunk_text` field. Hybrid search combines semantic matches with keyword matches.
 
 ## Quick start
 
@@ -152,7 +152,7 @@ After switching a deployment from pgvector to Pinecone, the migration keeps memo
 python -m agentic_memory.admin backfill-embeddings
 ```
 
-This sends existing memory text to the configured embedding provider. New API and worker-created memories are embedded automatically. The command processes bounded batches; after changing embedding models, run it to rebuild the full set before relying on semantic results.
+This creates missing local embeddings or upserts existing memory text into Pinecone's integrated `chunk_text` field. New API and worker-created memories use the same configured path automatically. The command processes bounded batches; run it after changing embedding models to rebuild the full set before relying on semantic results.
 
 Start the service:
 
@@ -166,7 +166,7 @@ In a second terminal, with the same virtual environment active, start the extrac
 python -m agentic_memory.worker
 ```
 
-The API stores episodes and returns an operation ID immediately. The worker reads pending operations, asks the configured LLM to extract memories, generates an embedding for each saved memory, and stores both together. Keep both processes running while trying episode ingestion.
+The API stores episodes and returns an operation ID immediately. The worker reads pending operations, asks the configured LLM to extract memories, then stores each memory with either a local embedding or a Pinecone document for integrated embedding. Keep both processes running while trying episode ingestion.
 
 Every data API request requires a tenant API key. After applying migrations, create a local key:
 
@@ -210,7 +210,7 @@ curl -X POST http://127.0.0.1:8000/v1/memories/search \
   -d '{"scope":{"user_id":"user-123"},"query":"Python backend preferences","mode":"hybrid"}'
 ```
 
-The service uses Gemini `gemini-embedding-001` by default, independently of the LLM selected for memory extraction. `GEMINI_API_KEY` is required to create memories and to use semantic or hybrid search. Saved memory text and search queries are sent to Google's embedding API; review its data-use terms before using private content. Lexical search does not call the embedding API, but new memories still receive vectors during creation. Search `score` is mode-specific: term overlap for lexical, cosine similarity for semantic, and reciprocal-rank fusion for hybrid.
+Local mode uses Gemini `gemini-embedding-001` independently of the extraction LLM. Hosted Pinecone mode uses the index's integrated `chunk_text` embedding for create and semantic search; `GEMINI_API_KEY` is needed only if Google Gemini is also selected for extraction. Search `score` is mode-specific: term overlap for lexical, Pinecone semantic similarity for semantic, and reciprocal-rank fusion for hybrid.
 
 The local setup uses a tenant API key created by the admin CLI. The compose file binds the API to localhost; TLS termination, production secret management, backups, and public ingress controls must be configured for a real deployment.
 
@@ -252,9 +252,9 @@ To start the local stack, add long random values for `GRAFANA_ADMIN_PASSWORD`, `
 
 Create two Render services from this repository and Dockerfile: a Web Service for the API and a Background Worker for extraction. Set the same environment variables on both services. The API listens on Render's `$PORT`; its health check path is `/ready`. The worker start command is `python -m agentic_memory.worker`.
 
-Set these hosted values on both services: `APP_ENV=production`, `PERSISTENCE_PROVIDER=mongodb`, `MONGO_DB_URI_TEMPLATE=mongodb+srv://<username>:<password>@<cluster-host>/`, `MONGO_DB_USER_NAME`, `MONGO_DB_USER_PASSWORD`, `MONGO_DB_NAME=agentic_memory`, `MEMORY_VECTOR_STORE=pinecone`, `PINECONE_API_KEY`, `PINECONE_INDEX_HOST`, `MEMORY_EMBEDDING_PROVIDER=google`, `MEMORY_EMBEDDING_MODEL=gemini-embedding-001`, `MEMORY_EMBEDDING_DIMENSIONS=768`, and `GEMINI_API_KEY`. Also set the extraction provider/model and matching API key: `MEMORY_LLM_PROVIDER=google`, `MEMORY_LLM_MODEL=gemini-3.5-flash-lite`, and `GEMINI_API_KEY` (or choose OpenRouter and set `OPENROUTER_API_KEY`). Generate independent random values for `MEMORY_METRICS_TOKEN` and `MEMORY_WORKER_METRICS_TOKEN`; set a shared random `MEMORY_GATEWAY_KEY` on this service and Northstar if platform gateway calls will use it.
+Set these hosted values on both services: `APP_ENV=production`, `PERSISTENCE_PROVIDER=mongodb`, `MONGO_DB_URI_TEMPLATE=mongodb+srv://<username>:<password>@<cluster-host>/`, `MONGO_DB_USER_NAME`, `MONGO_DB_USER_PASSWORD`, `MONGO_DB_NAME=agentic_memory`, `MEMORY_VECTOR_STORE=pinecone`, `PINECONE_API_KEY`, and `PINECONE_INDEX_HOST`. Pinecone's integrated `chunk_text` embedding handles memory embedding and search. Also set the extraction provider/model and matching API key: `MEMORY_LLM_PROVIDER=google`, `MEMORY_LLM_MODEL=gemini-3.5-flash-lite`, and `GEMINI_API_KEY` (or choose OpenRouter and set `OPENROUTER_API_KEY`). Generate independent random values for `MEMORY_METRICS_TOKEN` and `MEMORY_WORKER_METRICS_TOKEN`; set a shared random `MEMORY_GATEWAY_KEY` on this service and Northstar if platform gateway calls will use it.
 
-Create a Pinecone dense index with **768 dimensions** and **cosine** metric. Use the index host URL shown by Pinecone, not its console URL. On first startup MongoDB creates the database collections and indexes. Atlas Network Access must allow Render's outbound connections; Atlas M0 has a 512 MB storage cap and is suitable for a prototype, not a capacity guarantee.
+Use the existing Pinecone document index with its integrated `chunk_text` embedding. Do not create a separate 768-dimensional Gemini vector index for memory. Use the index host URL shown by Pinecone, not its console URL. On first startup MongoDB creates the database collections and indexes. Atlas Network Access must allow the deployment's outbound connections; Atlas M0 has a 512 MB storage cap and is suitable for a prototype, not a capacity guarantee.
 
 After the API is up, open the Render Shell for either service and create a tenant API key if you need direct service access: `python -m agentic_memory.admin create-api-key --tenant-id northstar --name northstar-platform`. Copy the printed bearer key once. If Northstar uses the shared gateway credential, configure the same `MEMORY_GATEWAY_KEY` on both APIs instead. Never put either value in the frontend.
 
@@ -262,7 +262,7 @@ Render's free Web Services spin down when idle and have no persistent disk; Mong
 
 ## Configuration
 
-Set `DATABASE_URL` to override the local SQLite database. Hosted persistence uses the Mongo settings in `.env.example`; copy that file to `.env` for local-only settings, and keep it ignored by Git. `MEMORY_LLM_PROVIDER` and `MEMORY_LLM_MODEL` control extraction. `MEMORY_EMBEDDING_PROVIDER`, `MEMORY_EMBEDDING_MODEL`, and `MEMORY_EMBEDDING_DIMENSIONS` control vector creation; the current model uses 768 dimensions, and changing models requires re-embedding records. `GEMINI_API_KEY` powers embeddings even when OpenRouter is selected for extraction. Optional Langfuse tracing starts when both Langfuse keys are configured. Raw episode text, memory contents, and search queries are not exported to Langfuse. Review Google's data-use terms before sending private memory content for embedding. See [the HLD](docs/architecture.md) for deployment requirements.
+Set `DATABASE_URL` to override the local SQLite database. Hosted persistence uses the Mongo settings in `.env.example`; copy that file to `.env` for local-only settings, and keep it ignored by Git. `MEMORY_LLM_PROVIDER` and `MEMORY_LLM_MODEL` control extraction. Local mode uses `MEMORY_EMBEDDING_PROVIDER`, `MEMORY_EMBEDDING_MODEL`, and `MEMORY_EMBEDDING_DIMENSIONS` for embeddings. Pinecone mode uses the index's integrated `chunk_text` model, so these embedding settings and a Gemini key are unnecessary unless Gemini is also the extraction provider. Optional Langfuse tracing starts when both Langfuse keys are configured. Raw episode text, memory contents, and search queries are not exported to Langfuse. See [the HLD](docs/architecture.md) for deployment requirements.
 
 Episode submissions may include an `Idempotency-Key` header to safely retry one event; reusing a key for different content returns `409`. `MEMORY_EPISODE_RETENTION_DAYS=0` keeps episodes until manual deletion; a positive value sets the default expiry for submissions that do not specify `expires_at`. Schedule `python -m agentic_memory.admin purge-expired-episodes` to permanently remove expired episodes and their derived memories. The API applies a per-process limit of `MEMORY_RATE_LIMIT_PER_MINUTE` requests per minute (default 120) to data routes. This is only a local/single-process guard; use shared gateway limits for multiple replicas.
 

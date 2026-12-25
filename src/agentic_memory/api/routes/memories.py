@@ -21,8 +21,9 @@ from agentic_memory.memory.retrieval import (
 from agentic_memory.memory.vector_store import (
     delete_vectors,
     get_vector_store_provider,
+    get_embedding_identity,
     metadata_for_memory,
-    upsert_vectors,
+    upsert_documents,
 )
 from agentic_memory.models import Episode, Memory, MemoryEmbedding
 
@@ -94,14 +95,21 @@ def create_memory(
         ):
             raise HTTPException(status_code=422, detail="Memory scope must match source episode")
 
-    try:
-        embedding_provider = embedding_provider_dependency()
-        vector = embedding_provider.embed_documents([request.content.strip()])[0]
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Memory embedding provider is temporarily unavailable",
-        ) from exc
+    pinecone = get_vector_store_provider() == "pinecone"
+    embedding_provider = None
+    if pinecone:
+        model, dimensions = get_embedding_identity()
+        vector = None
+    else:
+        try:
+            embedding_provider = embedding_provider_dependency()
+            vector = embedding_provider.embed_documents([request.content.strip()])[0]
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Memory embedding provider is temporarily unavailable",
+            ) from exc
+        model, dimensions = embedding_provider.model, embedding_provider.dimensions
 
     memory = Memory(
         id=str(uuid4()),
@@ -117,12 +125,11 @@ def create_memory(
         valid_until=request.valid_until,
         attributes=request.metadata,
     )
-    if get_vector_store_provider() == "pinecone":
+    if pinecone:
         try:
-            upsert_vectors(
+            upsert_documents(
                 tenant_id=tenant_id,
-                records=[{"id": memory.id, "metadata": metadata_for_memory(memory, embedding_provider.model)}],
-                vectors=[vector],
+                records=[{"id": memory.id, "content": memory.content, "metadata": metadata_for_memory(memory, model)}],
             )
         except Exception as exc:
             raise HTTPException(
@@ -134,8 +141,8 @@ def create_memory(
             memory,
             MemoryEmbedding(
                 memory_id=memory.id, tenant_id=tenant_id,
-                model=embedding_provider.model, dimensions=embedding_provider.dimensions,
-                embedding=vector if get_vector_store_provider() == "local" else None,
+                model=model, dimensions=dimensions,
+                embedding=None if pinecone else vector,
             ),
         ])
     except PersistenceConflict as exc:
@@ -165,12 +172,17 @@ def search_memories(
     semantic_hits = []
     if request.mode in {"semantic", "hybrid"}:
         try:
-            embedding_provider = embedding_provider_dependency()
-            query_vector = embedding_provider.embed_query(request.query)
+            pinecone = get_vector_store_provider() == "pinecone"
+            if pinecone:
+                model, query_vector = get_embedding_identity()[0], None
+            else:
+                embedding_provider = embedding_provider_dependency()
+                model, query_vector = embedding_provider.model, embedding_provider.embed_query(request.query)
             semantic_hits = semantic_search(
                 repository,
+                query=request.query,
                 query_vector=query_vector,
-                model=embedding_provider.model,
+                model=model,
                 scope=request.scope,
                 tenant_id=tenant_id,
                 memory_types=request.memory_types,

@@ -16,14 +16,15 @@ from agentic_memory.memory.embeddings import (
 from agentic_memory.models import APIKey, Episode, Memory, MemoryEmbedding, Operation, TenantLLMProfile
 from agentic_memory.memory.vector_store import (
     delete_vectors,
+    get_embedding_identity,
     get_vector_store_provider,
     metadata_for_memory,
-    upsert_vectors,
+    upsert_documents,
 )
 
 
 def backfill_embeddings(
-    *, provider: EmbeddingProvider, batch_size: int = 100,
+    *, provider: EmbeddingProvider | None = None, batch_size: int = 100,
     repository: PersistenceRepository | None = None,
 ) -> int:
     """Create missing vectors or replace vectors from an older model in batches."""
@@ -31,35 +32,41 @@ def backfill_embeddings(
         raise ValueError("batch_size must be between 1 and 500")
     repository = repository or (SQLAlchemyRepository(SessionFactory) if os.getenv("PERSISTENCE_PROVIDER", "sqlalchemy").strip().casefold() != "mongodb" else get_repository())
     memories = repository.find_many(Memory, sort=("created_at", 1))
+    pinecone = get_vector_store_provider() == "pinecone"
+    if not pinecone and provider is None:
+        raise ValueError("An embedding provider is required for local vector storage")
+    model, dimensions = get_embedding_identity() if pinecone else (provider.model, provider.dimensions)
     embedding_by_id = {row.memory_id: row for row in repository.find_many(MemoryEmbedding)}
-    stale = [row for row in memories if (embedding_by_id.get(row.id) is None or embedding_by_id[row.id].model != provider.model or embedding_by_id[row.id].dimensions != provider.dimensions)]
+    stale = [row for row in memories if (embedding_by_id.get(row.id) is None or embedding_by_id[row.id].model != model or embedding_by_id[row.id].dimensions != dimensions)]
     updated_count = 0
     for start in range(0, len(stale), batch_size):
         rows = stale[start:start + batch_size]
-        vectors = provider.embed_documents([row.content for row in rows])
+        if pinecone:
+            vectors = [None] * len(rows)
+        else:
+            assert provider is not None
+            vectors = provider.embed_documents([row.content for row in rows])
         if len(vectors) != len(rows):
             raise RuntimeError("Embedding provider returned an unexpected result count")
-        pinecone = get_vector_store_provider() == "pinecone"
         if pinecone:
-            grouped: dict[str, list[tuple[Memory, list[float]]]] = {}
-            for memory, vector in zip(rows, vectors, strict=True):
-                grouped.setdefault(memory.tenant_id, []).append((memory, vector))
+            grouped: dict[str, list[Memory]] = {}
+            for memory in rows:
+                grouped.setdefault(memory.tenant_id, []).append(memory)
             for tenant_id, items in grouped.items():
-                upsert_vectors(
+                upsert_documents(
                     tenant_id=tenant_id,
                     records=[
-                        {"id": memory.id, "metadata": metadata_for_memory(memory, provider.model)}
-                        for memory, _vector in items
+                        {"id": memory.id, "content": memory.content, "metadata": metadata_for_memory(memory, model)}
+                        for memory in items
                     ],
-                    vectors=[vector for _memory, vector in items],
                 )
         for memory, vector in zip(rows, vectors, strict=True):
             embedding = embedding_by_id.get(memory.id)
             if embedding is None:
-                embedding = MemoryEmbedding(memory_id=memory.id, tenant_id=memory.tenant_id, model=provider.model, dimensions=provider.dimensions, embedding=None if pinecone else vector)
+                embedding = MemoryEmbedding(memory_id=memory.id, tenant_id=memory.tenant_id, model=model, dimensions=dimensions, embedding=vector)
                 repository.insert_many([embedding])
             else:
-                repository.update_one(MemoryEmbedding, {"memory_id": memory.id}, {"model": provider.model, "dimensions": provider.dimensions, "embedding": None if pinecone else vector})
+                repository.update_one(MemoryEmbedding, {"memory_id": memory.id}, {"model": model, "dimensions": dimensions, "embedding": vector})
             updated_count += 1
     return updated_count
 
@@ -157,11 +164,13 @@ def main() -> int:
     if args.command == "backfill-embeddings":
         if not 1 <= args.batch_size <= 500:
             parser.error("--batch-size must be between 1 and 500")
+        provider = None
         try:
-            provider = get_embedding_provider()
+            provider = None if get_vector_store_provider() == "pinecone" else get_embedding_provider()
             count = backfill_embeddings(provider=provider, batch_size=args.batch_size)
         finally:
-            close_embedding_provider()
+            if provider is not None:
+                close_embedding_provider()
         print(f"Created or refreshed {count} memory embeddings.")
         return 0
 

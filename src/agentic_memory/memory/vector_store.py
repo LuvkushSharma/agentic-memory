@@ -24,6 +24,17 @@ def get_vector_store_provider() -> str:
     return provider
 
 
+def get_embedding_identity() -> tuple[str, int]:
+    """Embedding identity used by memory rows and search validation."""
+    if get_vector_store_provider() == "pinecone":
+        # The Northstar Pinecone document index uses integrated
+        # llama-text-embed-v2 on its chunk_text field.
+        return "pinecone/llama-text-embed-v2", 1024
+    from agentic_memory.config import get_embedding_settings
+    settings = get_embedding_settings()
+    return settings.model, settings.dimensions
+
+
 def get_pinecone_settings() -> PineconeSettings:
     api_key = os.getenv("PINECONE_API_KEY", "").strip()
     index_host = os.getenv("PINECONE_INDEX_HOST", "").strip().rstrip("/")
@@ -63,41 +74,39 @@ def check_vector_store() -> None:
         response.raise_for_status()
 
 
-def upsert_vectors(
-    *, tenant_id: str, records: list[dict[str, Any]], vectors: list[list[float]]
-) -> None:
-    """Store memory vectors with tenant-owned namespace and filter metadata."""
+def upsert_documents(*, tenant_id: str, records: list[dict[str, Any]]) -> None:
+    """Store text documents; Pinecone embeds each memory's content on write."""
     if get_vector_store_provider() != "pinecone" or not records:
         return
-    if len(records) != len(vectors):
-        raise ValueError("Vector and metadata counts do not match")
-    payload = {
-        "namespace": _namespace(tenant_id),
-        "vectors": [
-            {"id": record["id"], "values": vector, "metadata": record["metadata"]}
-            for record, vector in zip(records, vectors, strict=True)
-        ],
-    }
+    documents = [
+            {"_id": record["id"], "chunk_text": record["content"], **record["metadata"]}
+            for record in records
+    ]
     with _client() as client:
-        response = client.post("/vectors/upsert", json=payload)
-        response.raise_for_status()
+        for start in range(0, len(documents), 96):
+            response = client.post(
+                f"/namespaces/{_namespace(tenant_id)}/documents/upsert",
+                json={"documents": documents[start : start + 96]},
+            )
+            response.raise_for_status()
 
 
 def delete_vectors(*, tenant_id: str, memory_ids: list[str]) -> None:
     if get_vector_store_provider() != "pinecone" or not memory_ids:
         return
     with _client() as client:
-        response = client.post(
-            "/vectors/delete",
-            json={"namespace": _namespace(tenant_id), "ids": memory_ids},
-        )
-        response.raise_for_status()
+        for start in range(0, len(memory_ids), 1000):
+            response = client.post(
+                f"/namespaces/{_namespace(tenant_id)}/documents/delete",
+                json={"ids": memory_ids[start : start + 1000]},
+            )
+            response.raise_for_status()
 
 
 def query_vectors(
     *,
     tenant_id: str,
-    vector: list[float],
+    query: str,
     model: str,
     scope: Any,
     memory_types: list[str] | None,
@@ -123,18 +132,16 @@ def query_vectors(
     }]
     with _client() as client:
         response = client.post(
-            "/query",
+            f"/namespaces/{_namespace(tenant_id)}/documents/search",
             json={
-                "namespace": _namespace(tenant_id),
-                "vector": vector,
-                "topK": limit,
-                "includeMetadata": False,
+                "score_by": [{"type": "embed", "fields": ["chunk_text"], "query": query}],
+                "top_k": limit,
                 "filter": filters,
             },
         )
         response.raise_for_status()
         matches = response.json().get("matches", [])
-    return [(str(match["id"]), float(match["score"])) for match in matches]
+    return [(str(match["_id"]), float(match["_score"])) for match in matches]
 
 
 def metadata_for_memory(memory: Any, model: str) -> dict[str, Any]:
