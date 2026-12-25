@@ -10,12 +10,13 @@ from threading import Thread
 from uuid import uuid4
 from wsgiref.simple_server import make_server
 
-from agentic_memory.config import get_tenant_llm_settings
+from agentic_memory.config import get_tenant_llm_settings, validate_hosted_storage_configuration
 from agentic_memory.database import SessionFactory
 from agentic_memory.memory.extraction import MemoryExtractor
 from agentic_memory.memory.embeddings import EmbeddingProvider, close_embedding_provider, get_embedding_provider
 from agentic_memory.memory.vector_store import (
     get_vector_store_provider,
+    check_vector_store,
     metadata_for_memory,
     upsert_vectors,
 )
@@ -211,6 +212,10 @@ def process_one_operation(
 
 def run_worker() -> None:
     logging.basicConfig(level=logging.INFO)
+    validate_hosted_storage_configuration()
+    repository = _repository()
+    repository.check_connection()
+    check_vector_store()
     from prometheus_client import make_wsgi_app
 
     metrics_port = int(os.getenv("MEMORY_WORKER_METRICS_PORT", "8003"))
@@ -239,6 +244,9 @@ def run_worker() -> None:
     finally:
         close_embedding_provider()
         flush_traces()
+        close = getattr(repository, "close", None)
+        if close is not None:
+            close()
 
 
 if __name__ == "__main__":

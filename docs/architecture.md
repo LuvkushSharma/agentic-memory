@@ -31,7 +31,7 @@ The design keeps source events and reusable memories distinct. This allows the s
 | --- | --- | --- |
 | Runtime and API | Python 3.12+ with FastAPI; REST/JSON under `/v1` | Typed request/response models and generated OpenAPI docs provide a clear integration contract. |
 | Local development | SQLite through SQLAlchemy | The service can run locally without a database server. This is a development adapter, not the production deployment target. |
-| Deployed storage | PostgreSQL plus Pinecone | Keeps structured records, metadata, provenance, and the durable worker queue. Pinecone provides hosted semantic vector search separately. |
+| Deployed storage | MongoDB Atlas plus Pinecone | Keeps structured records, metadata, provenance, and the durable worker queue in MongoDB. Pinecone provides hosted semantic vector search separately. |
 | ORM and migrations | SQLAlchemy 2.x and Alembic | Relational mapping and explicit schema migrations keep database changes reviewable. |
 | Durable types | `episodic`, `semantic`, `procedural` | Covers events, reusable facts/preferences, and reusable methods. Working context stays in the agent runtime. |
 | Source records | Store episodes separately from derived memories and link them by ID | Preserves event context and provenance without treating every transcript turn as a durable fact. |
@@ -46,7 +46,7 @@ The API now authenticates all data routes with tenant-scoped bearer keys. Health
 
 For the current single-deployment implementation, operators provision secrets into the worker environment using `TENANT_GEMINI_*` or `TENANT_OPENROUTER_*` names, then associate the variable name with the profile through `set-llm-profile`. Delete a profile with `delete-llm-profile`. Environment references keep this first implementation simple and avoid plaintext keys in database rows, but they are not a managed secret service. Before multi-customer public use, replace the resolver with a cloud secret manager, restrict who can create profiles, audit rotations, and validate that worker replicas receive secret updates. The authenticated tenant ID—not a caller-chosen actor ID—selects the profile.
 
-The embedding model is configured independently from the extraction LLM. `GEMINI_API_KEY` is currently used to embed memory text at write time and the query at semantic-search time. Hosted vectors live in Pinecone under a tenant-specific namespace; SQL stores each vector record's model and dimension for reconciliation. Pinecone performs cosine search. SQLite uses JSON vectors and in-process cosine ranking for local development only. The API defaults to hybrid search, combining lexical and semantic rankings with reciprocal-rank fusion (RRF), which does not assume that term counts and cosine similarity share a score scale. A lexical-only mode remains available for exact terms and does not make a query embedding call.
+The embedding model is configured independently from the extraction LLM. `GEMINI_API_KEY` is currently used to embed memory text at write time and the query at semantic-search time. Hosted vectors live in Pinecone under a tenant-specific namespace; MongoDB stores each vector record's model and dimension for reconciliation. Pinecone performs cosine search. SQLite uses JSON vectors and in-process cosine ranking for local development only. The API defaults to hybrid search, combining lexical and semantic rankings with reciprocal-rank fusion (RRF), which does not assume that term counts and cosine similarity share a score scale. A lexical-only mode remains available for exact terms and does not make a query embedding call.
 
 Embedding generation sends memory text and semantic/hybrid queries to Google. Check provider data-use terms before embedding private data. Langfuse metadata contains only embedding model, task, dimensions, and text/vector counts.
 
@@ -107,7 +107,7 @@ flowchart TB
     API --> Client
 ```
 
-SQLite is the local development adapter. Hosted deployments use PostgreSQL for durable structured records and the worker queue, and Pinecone for semantic vectors. API schemas and domain rules remain database-independent.
+SQLite is the local development adapter. Hosted deployments use MongoDB Atlas for durable structured records and the worker queue, and Pinecone for semantic vectors. API schemas and domain rules remain database-independent.
 
 ## 6. Request and data flows
 

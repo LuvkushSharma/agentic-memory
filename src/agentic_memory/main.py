@@ -9,18 +9,28 @@ from fastapi.responses import Response
 from agentic_memory.api.routes.health import router as health_router
 from agentic_memory.api.routes.episodes import router as episodes_router
 from agentic_memory.api.routes.memories import router as memories_router
+from agentic_memory.config import validate_hosted_storage_configuration
 from agentic_memory.api.rate_limit import apply_rate_limit
 from agentic_memory.memory.embeddings import close_embedding_provider
+from agentic_memory.memory.vector_store import check_vector_store
 from agentic_memory.metrics import HTTP_REQUESTS, HTTP_REQUEST_DURATION, render_metrics
 from agentic_memory.observability import flush_traces, observation, tracing_enabled
+from agentic_memory.persistence import get_repository
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
+    validate_hosted_storage_configuration()
+    repository = get_repository()
     try:
+        repository.check_connection()
+        check_vector_store()
         yield
     finally:
         close_embedding_provider()
         flush_traces()
+        close = getattr(repository, "close", None)
+        if close is not None:
+            close()
 
 
 app = FastAPI(

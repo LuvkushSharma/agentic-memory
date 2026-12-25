@@ -29,6 +29,22 @@ def get_mongo_connection() -> tuple[str, str]:
     uri = f"{parsed.scheme}://{quote(username, safe='')}:{quote(password, safe='')}@{host}/{quote(database, safe='')}?{options}"
     return uri, database
 
+
+def validate_hosted_storage_configuration() -> None:
+    """Prevent hosted API/worker processes from silently using ephemeral stores."""
+    if os.getenv("APP_ENV", "local").strip().casefold() == "local":
+        return
+    persistence = os.getenv("PERSISTENCE_PROVIDER", "sqlalchemy").strip().casefold()
+    if persistence != "mongodb":
+        raise RuntimeError("Hosted Agentic Memory requires PERSISTENCE_PROVIDER=mongodb")
+    from agentic_memory.memory.vector_store import get_pinecone_settings, get_vector_store_provider
+    if get_vector_store_provider() != "pinecone":
+        raise RuntimeError("Hosted Agentic Memory requires MEMORY_VECTOR_STORE=pinecone")
+    get_mongo_connection()
+    get_pinecone_settings()
+    get_embedding_settings()
+    get_llm_settings()
+
 ProviderName = Literal["google", "openrouter"]
 GeminiThinkingLevel = Literal["low", "medium", "high"]
 

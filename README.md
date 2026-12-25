@@ -32,7 +32,7 @@ The service is designed to be consumed by independent applications, including a 
 
 ### Current status
 
-The service has a FastAPI API, a background extraction worker, tenant-scoped storage, and lexical, semantic, and hybrid retrieval. It uses SQLite for local development, PostgreSQL for durable structured records, and Pinecone for hosted semantic vector search. Metrics and a local Grafana dashboard are included.
+The service has a FastAPI API, a background extraction worker, tenant-scoped storage, and lexical, semantic, and hybrid retrieval. It uses SQLite for local development, MongoDB Atlas for hosted durable records, and Pinecone for hosted semantic vector search. Metrics and a local Grafana dashboard are included.
 
 ## Architecture
 
@@ -112,7 +112,7 @@ These are the service's three long-term memory types. “Fact-based” and “pr
 
 ## Is this a vector database?
 
-Hosted semantic vectors live in Pinecone; episode, memory, account-key, and operation records remain in the relational database. This split keeps the SQL store authoritative for content and provenance while Pinecone handles nearest-neighbor retrieval.
+Hosted semantic vectors live in Pinecone; episode, memory, account-key, and operation records remain in MongoDB Atlas. MongoDB is authoritative for content and provenance while Pinecone handles nearest-neighbor retrieval.
 
 - **Locally:** SQLite stores vectors as JSON and Python computes cosine similarity for small development datasets.
 - **On Render:** configure `MEMORY_VECTOR_STORE=pinecone`, `PINECONE_API_KEY`, and `PINECONE_INDEX_HOST`. Create a dense cosine index with the same dimension as `MEMORY_EMBEDDING_DIMENSIONS` (currently 768). Each tenant is routed to its own hashed Pinecone namespace; the API then rechecks scope and lifecycle filters against SQL before returning any result.
@@ -126,7 +126,7 @@ The embedding model converts each saved memory into 768 numbers. Search converts
 - Python 3.12 or newer
 - `pip`
 
-The project uses SQLite for local development. PostgreSQL is the target for deployed relational records, and Pinecone is the hosted vector store. Install the optional driver with `python -m pip install -e '.[postgres]'` when using PostgreSQL.
+The project uses SQLite for local development and MongoDB Atlas plus Pinecone in hosted mode. PostgreSQL remains an optional SQLAlchemy adapter for environments that choose it; switching storage is controlled by the persistence adapter setting.
 
 ### Install and run
 
@@ -248,15 +248,21 @@ The API exposes Prometheus-formatted service metrics at `GET /metrics`; the work
 
 To start the local stack, add long random values for `GRAFANA_ADMIN_PASSWORD`, `MEMORY_METRICS_TOKEN`, and `MEMORY_WORKER_METRICS_TOKEN` to `.env`. Create `.local/metrics-api-token` and `.local/metrics-worker-token` with the matching token values; these files are mounted read-only by Prometheus and should remain private. Then run `docker compose up --build`. Open [Grafana](http://127.0.0.1:3000) and sign in with the configured admin user/password. Prometheus is available at [127.0.0.1:9090](http://127.0.0.1:9090). Both ports are bound to localhost. The dashboard and alert rules are provisioned from `monitoring/`; they are a local starting point, not a configured notification destination. See [metrics and alert design](docs/architecture.md#metrics-and-alerts).
 
-## Free hosted demo
+## Render deployment with MongoDB Atlas and Pinecone
 
-The deployment goal is a small learning/demo service on Render or a similar host. EC2 and Kubernetes are out of scope.
+Create two Render services from this repository and Dockerfile: a Web Service for the API and a Background Worker for extraction. Set the same environment variables on both services. The API listens on Render's `$PORT`; its health check path is `/ready`. The worker start command is `python -m agentic_memory.worker`.
 
-Render can host the API and a PostgreSQL database, while Pinecone hosts semantic vectors. Render's free Postgres is limited to 1 GB and expires after 30 days; a continuously running Render background worker has no free compute plan. For a longer-lived free prototype, Atlas M0 is one possible relational store (512 MB hard cap), but using MongoDB here would require a Mongo persistence adapter because this service currently uses SQLAlchemy. See [Render's free-tier limits](https://render.com/docs/free) and [background-worker model](https://render.com/docs/background-workers).
+Set these hosted values on both services: `APP_ENV=production`, `PERSISTENCE_PROVIDER=mongodb`, `MONGO_DB_URI_TEMPLATE=mongodb+srv://<username>:<password>@<cluster-host>/`, `MONGO_DB_USER_NAME`, `MONGO_DB_USER_PASSWORD`, `MONGO_DB_NAME=agentic_memory`, `MEMORY_VECTOR_STORE=pinecone`, `PINECONE_API_KEY`, `PINECONE_INDEX_HOST`, `MEMORY_EMBEDDING_PROVIDER=google`, `MEMORY_EMBEDDING_MODEL=gemini-embedding-001`, `MEMORY_EMBEDDING_DIMENSIONS=768`, and `GEMINI_API_KEY`. Also set the extraction provider/model and matching API key: `MEMORY_LLM_PROVIDER=google`, `MEMORY_LLM_MODEL=gemini-3.5-flash-lite`, and `GEMINI_API_KEY` (or choose OpenRouter and set `OPENROUTER_API_KEY`). Generate independent random values for `MEMORY_METRICS_TOKEN` and `MEMORY_WORKER_METRICS_TOKEN`; set a shared random `MEMORY_GATEWAY_KEY` on this service and Northstar if platform gateway calls will use it.
+
+Create a Pinecone dense index with **768 dimensions** and **cosine** metric. Use the index host URL shown by Pinecone, not its console URL. On first startup MongoDB creates the database collections and indexes. Atlas Network Access must allow Render's outbound connections; Atlas M0 has a 512 MB storage cap and is suitable for a prototype, not a capacity guarantee.
+
+After the API is up, open the Render Shell for either service and create a tenant API key if you need direct service access: `python -m agentic_memory.admin create-api-key --tenant-id northstar --name northstar-platform`. Copy the printed bearer key once. If Northstar uses the shared gateway credential, configure the same `MEMORY_GATEWAY_KEY` on both APIs instead. Never put either value in the frontend.
+
+Render's free Web Services spin down when idle and have no persistent disk; MongoDB Atlas and Pinecone provide the durable data stores. Render does not offer free Background Workers, so episode extraction needs a paid worker instance for continuous processing. See [Render free limits](https://render.com/docs/free), [Render Web Services](https://render.com/docs/web-services), and [Render Background Workers](https://render.com/docs/background-workers).
 
 ## Configuration
 
-Set `DATABASE_URL` to override the local SQLite database. For PostgreSQL, use a URL such as `postgresql+psycopg://user:password@localhost:5432/agentic_memory`. Copy `.env.example` to `.env` for local-only settings; `.env` is ignored by Git. `MEMORY_LLM_PROVIDER` and `MEMORY_LLM_MODEL` control extraction. `MEMORY_EMBEDDING_PROVIDER`, `MEMORY_EMBEDDING_MODEL`, and `MEMORY_EMBEDDING_DIMENSIONS` control vector creation; the current schema fixes dimensions at 768, and changing model requires re-embedding records. `GEMINI_API_KEY` is used for the current embedding adapter even when OpenRouter is selected for extraction. Optional Langfuse tracing starts when both Langfuse keys are configured. Raw episode text, memory contents, and search queries are not exported to Langfuse. Review Google's data-use terms before sending private memory content for embedding. See [the HLD](docs/architecture.md) for deployment requirements.
+Set `DATABASE_URL` to override the local SQLite database. Hosted persistence uses the Mongo settings in `.env.example`; copy that file to `.env` for local-only settings, and keep it ignored by Git. `MEMORY_LLM_PROVIDER` and `MEMORY_LLM_MODEL` control extraction. `MEMORY_EMBEDDING_PROVIDER`, `MEMORY_EMBEDDING_MODEL`, and `MEMORY_EMBEDDING_DIMENSIONS` control vector creation; the current model uses 768 dimensions, and changing models requires re-embedding records. `GEMINI_API_KEY` powers embeddings even when OpenRouter is selected for extraction. Optional Langfuse tracing starts when both Langfuse keys are configured. Raw episode text, memory contents, and search queries are not exported to Langfuse. Review Google's data-use terms before sending private memory content for embedding. See [the HLD](docs/architecture.md) for deployment requirements.
 
 Episode submissions may include an `Idempotency-Key` header to safely retry one event; reusing a key for different content returns `409`. `MEMORY_EPISODE_RETENTION_DAYS=0` keeps episodes until manual deletion; a positive value sets the default expiry for submissions that do not specify `expires_at`. Schedule `python -m agentic_memory.admin purge-expired-episodes` to permanently remove expired episodes and their derived memories. The API applies a per-process limit of `MEMORY_RATE_LIMIT_PER_MINUTE` requests per minute (default 120) to data routes. This is only a local/single-process guard; use shared gateway limits for multiple replicas.
 
@@ -316,7 +322,7 @@ This sends only synthetic queries and memories to the configured Google embeddin
 
 ## Local PostgreSQL and Pinecone reference
 
-The optional Compose setup runs PostgreSQL, a one-shot migration, the API, and one worker in separate containers. Set `MEMORY_VECTOR_STORE=pinecone` and the Pinecone credentials to exercise hosted vector search; local mode can be used without Pinecone. On Render, use a managed PostgreSQL database for durable episodes, memories, API keys, and operation queue records, plus the Pinecone index for vectors. The API and worker must share the same `DATABASE_URL` and Pinecone settings.
+The optional Compose setup runs PostgreSQL, a one-shot migration, the API, and one worker in separate containers. Set `MEMORY_VECTOR_STORE=pinecone` and the Pinecone credentials to exercise hosted vector search; local mode can be used without Pinecone. On Render, use MongoDB Atlas for durable episodes, memories, API keys, and operation queue records, plus Pinecone for vectors. The API and worker must share the MongoDB and Pinecone settings.
 
 ```bash
 cp -n .env.example .env
