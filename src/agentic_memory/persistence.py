@@ -19,6 +19,18 @@ Entity = TypeVar("Entity")
 _ENTITY_TYPES = (APIKey, Episode, Memory, MemoryEmbedding, Operation, TenantLLMProfile)
 
 
+def _evaluate_column_default(default: Any) -> Any:
+    """Evaluate a SQLAlchemy column default outside a SQLAlchemy session.
+
+    SQLAlchemy wraps callable defaults in a function that accepts an execution
+    context, even when the original callable takes no arguments. The Mongo
+    adapter has no SQLAlchemy context; defaults used here do not need one.
+    """
+    if not callable(default):
+        return default
+    return default(None)
+
+
 class PersistenceConflict(Exception):
     """A durable uniqueness or state-transition conflict."""
 
@@ -177,13 +189,14 @@ class MongoRepository:
     def _document(entity: object) -> dict[str, Any]:
         mapper = entity.__mapper__
         data = {attribute.key: getattr(entity, attribute.key) for attribute in mapper.column_attrs}
-        for column in mapper.columns:
-            attribute_name = column.key
+        for attribute in mapper.column_attrs:
+            attribute_name = attribute.key
+            column = attribute.columns[0]
             if attribute_name not in data:
                 continue
             if data[attribute_name] is None and column.default is not None:
                 default = column.default.arg
-                data[attribute_name] = default() if callable(default) else default
+                data[attribute_name] = _evaluate_column_default(default)
                 setattr(entity, attribute_name, data[attribute_name])
         primary = entity.__mapper__.primary_key[0].key
         data["_id"] = data[primary]
