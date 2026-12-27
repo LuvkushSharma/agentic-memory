@@ -15,7 +15,12 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
-def utc_now() -> datetime:
+def utc_now(_context: object | None = None) -> datetime:
+    """Provide timestamps to both SQLAlchemy and the Mongo adapter.
+
+    SQLAlchemy may pass a default execution context, while MongoRepository
+    evaluates column defaults directly without one.
+    """
     return datetime.now(timezone.utc)
 
 
