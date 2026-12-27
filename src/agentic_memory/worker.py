@@ -99,6 +99,10 @@ def _process_operation(
     # do not keep database locks open.
     episode_copy = Episode(**episode_snapshot)
     candidates = extractor.extract(episode_copy)
+    selected_types = episode_copy.attributes.get("memory_types")
+    if isinstance(selected_types, list):
+        allowed_types = {kind for kind in selected_types if kind in {"episodic", "semantic", "procedural"}}
+        candidates = [candidate for candidate in candidates if candidate.memory_type in allowed_types]
     pinecone = get_vector_store_provider() == "pinecone"
     if pinecone:
         model, dimensions = get_embedding_identity()

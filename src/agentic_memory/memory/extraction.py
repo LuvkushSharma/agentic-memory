@@ -20,6 +20,15 @@ or sensitive personal data. If nothing is worth remembering, return an empty lis
 Return only data matching the requested schema."""
 
 
+def _system_instruction(episode: Episode) -> str:
+    selected = episode.attributes.get("memory_types")
+    allowed = [kind for kind in selected if kind in {"episodic", "semantic", "procedural"}] if isinstance(selected, list) else []
+    if not allowed:
+        return SYSTEM_INSTRUCTION
+    labels = ", ".join(sorted(allowed))
+    return f"{SYSTEM_INSTRUCTION}\nOnly extract memories of these selected types: {labels}. Return an empty list for all other types."
+
+
 class MemoryCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -119,7 +128,7 @@ class GoogleMemoryExtractor:
                     f"Event text:\n{episode.content}"
                 ),
                 config=self._types.GenerateContentConfig(
-                    system_instruction=SYSTEM_INSTRUCTION,
+                    system_instruction=_system_instruction(episode),
                     response_mime_type="application/json",
                     response_json_schema=response_schema,
                     thinking_config=self._types.ThinkingConfig(
@@ -173,7 +182,7 @@ class OpenRouterMemoryExtractor:
                 max_tokens=1_500,
                 response_format={"type": "json_object"},
                 messages=[
-                    {"role": "system", "content": SYSTEM_INSTRUCTION},
+                    {"role": "system", "content": _system_instruction(episode)},
                     {
                         "role": "user",
                         "content": (

@@ -64,6 +64,35 @@ def seed_operation(database: sessionmaker[Session]) -> str:
     return operation.id
 
 
+def test_worker_enforces_selected_memory_types(
+    database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    episode = Episode(
+        id="episode-selected-types", tenant_id="local", user_id="user-worker",
+        agent_id="agent-worker", session_id=None, source="conversation",
+        content="Remember the preferred style.", occurred_at=datetime.now(timezone.utc),
+        attributes={"memory_types": ["semantic"]},
+    )
+    operation = Operation(
+        id="operation-selected-types", tenant_id="local", episode_id=episode.id,
+        status="pending",
+    )
+    with database.begin() as session:
+        session.add_all([episode, operation])
+    monkeypatch.setattr(worker, "SessionFactory", database)
+    extractor = StubExtractor([
+        MemoryCandidate(memory_type="semantic", content="Prefers concise answers", confidence=0.9),
+        MemoryCandidate(memory_type="episodic", content="Asked for a summary today", confidence=0.9),
+        MemoryCandidate(memory_type="procedural", content="Use a three step response", confidence=0.9),
+    ])
+
+    assert worker.process_one_operation(extractor, StubEmbeddingProvider()) is True
+
+    with database() as session:
+        memories = list(session.scalars(select(Memory)))
+    assert [memory.memory_type for memory in memories] == ["semantic"]
+
+
 def test_worker_saves_scoped_provenance_linked_memories_atomically(
     database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:

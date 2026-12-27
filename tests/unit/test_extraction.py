@@ -43,6 +43,15 @@ def test_extraction_result_accepts_valid_memories() -> None:
     ]
 
 
+def test_extraction_instruction_respects_agent_selected_memory_types() -> None:
+    episode = sample_episode()
+    episode.attributes = {"memory_types": ["semantic", "procedural"]}
+
+    instruction = extraction._system_instruction(episode)
+
+    assert "Only extract memories of these selected types: procedural, semantic" in instruction
+
+
 @pytest.mark.parametrize(
     "payload",
     [
