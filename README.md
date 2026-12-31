@@ -1,19 +1,33 @@
 <div align="center">
 
-# Agentic Memory
+# Agentic Memory — Long-Term Memory API for AI Agents
 
-**Reusable memory infrastructure for AI agents and applications.**
+![Agentic Memory architecture: capture episodes, extract memories in a background worker, store provenance, and retrieve ranked context](docs/assets/architecture-overview.svg)
 
-Capture events, maintain durable memories, and retrieve relevant context through a versioned API.
+**Open-source, reusable long-term memory infrastructure for AI agents and applications.** Capture interaction episodes, extract episodic, semantic, and procedural memories, preserve their sources, and retrieve relevant context through a versioned FastAPI service.
 
-[Architecture](docs/architecture.md) · [API docs](http://127.0.0.1:8000/docs) · [Issues](https://github.com/LuvkushSharma/agentic-memory/issues)
+[Architecture](docs/architecture.md) · [Local API docs](http://127.0.0.1:8000/docs) · [Northstar Agent Platform](https://github.com/LuvkushSharma/agent-platform) · [Issues](https://github.com/LuvkushSharma/agentic-memory/issues)
 
 </div>
 
 ---
 
+## Why use Agentic Memory?
+
+Give an agent or application durable context across sessions without coupling it to one model provider or agent framework. The API records source episodes, processes extraction asynchronously, and returns scoped memories with provenance so applications can see why a result was retrieved.
+
+**Core capabilities:** tenant-scoped episode capture, background LLM extraction, episodic/semantic/procedural memory types, lexical/semantic/hybrid search, source-linked results, API-key authentication, local SQLite development, MongoDB Atlas records, Pinecone semantic search, metrics, and a Grafana dashboard.
+
+## Related Northstar services
+
+- [Agent Platform API](https://github.com/LuvkushSharma/agent-platform) — authenticated application and tenant boundary.
+- [Workflow Management Service](https://github.com/LuvkushSharma/workflow-management-service) — durable Temporal workflow orchestration.
+- [Northstar Studio Console](https://github.com/LuvkushSharma/agent-platform-console) — visual agent and workflow workspace.
+
+
 ## Contents
 
+- [Why use Agentic Memory?](#why-use-agentic-memory)
 - [Overview](#overview)
 - [Architecture](#architecture)
 - [Memory model](#memory-model)
@@ -39,7 +53,7 @@ The service has a FastAPI API, a background extraction worker, tenant-scoped sto
 ```mermaid
 flowchart TB
     App[Agent or application] -->|1. Send an event| API[FastAPI API]
-    API -->|2. Save event and work ticket| DB[(PostgreSQL<br/>Episodes · Operations · Memories)]
+    API -->|2. Save event and work ticket| DB[(MongoDB Atlas<br/>or local SQLite)]
     DB -->|3. Worker claims pending ticket| Worker[Background worker]
     Worker -->|4. Event text| LLM[Extraction model\nGemini or OpenRouter]
     LLM -->|5. Typed memory candidates| Worker
@@ -61,7 +75,7 @@ flowchart TB
     class DB,Pinecone storage
 ```
 
-**How to read this:** the API quickly saves the original event and a “please process this” ticket. The worker does the slower model work in the background. The memory record and source link stay in PostgreSQL. In hosted mode, Pinecone stores semantic vectors in a namespace derived from the authenticated tenant; local development stores vectors as JSON in SQLite. When an agent searches later, results are hydrated from PostgreSQL and returned through the API.
+**How to read this:** the API quickly saves the original event and a “please process this” ticket. The worker does the slower model work in the background. The memory record and source link stay in MongoDB Atlas in hosted mode or SQLite during local development. Pinecone stores hosted semantic vectors in a namespace derived from the authenticated tenant; local development stores vectors as JSON in SQLite. When an agent searches later, results are hydrated from the configured record store and returned through the API.
 
 The complete design, data lifecycle, API contract, and implementation decisions are in the [High-Level Design](docs/architecture.md).
 
@@ -77,7 +91,7 @@ flowchart LR
         LLM --> M[Useful memory text]
         M --> EM[Embedding model]
         EM --> V[Vector: a list of 768 numbers]
-        M --> STORE[(PostgreSQL<br/>Memory row and provenance)]
+        M --> STORE[(MongoDB Atlas / SQLite<br/>Memory row and provenance)]
         V --> PC[(Pinecone vector index)]
     end
     subgraph Find[Find a memory later]
